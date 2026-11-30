@@ -36,7 +36,7 @@ The grid is computed directly after every compatible volumetric line-sampler dis
 
 The release also provides `TLOU-Remastered-Correcao-Crash-Volumetrica-Compativel.zip` for installations that already combine this feature with **Enable Extra Shadows**, the volumetric hard-edge correction, or other compatible executable changes. Do not copy the full flashlight executable over such an installation: that would replace features supplied by the other executable.
 
-Instead, use `TLOU-Remastered-Correcao-Crash-Volumetrica-Arraste-e-Solte.zip`: extract it and drag the game root folder onto `Install-Volumetric-Crash-Compatibility.cmd`. The installer verifies the exact known cache-gate signature, writes a timestamped backup, and changes only the 15 bytes that disable the unsafe cross-dispatch grid cache. It refuses unknown executables and is idempotent. This preserves all other bytes, including the Extra Shadows menu row and its behavior.
+Instead, run `Install-Volumetric-Crash-Compatibility.ps1` from the compatibility ZIP with `-GamePath` pointing to the game directory. The installer verifies the exact known cache-gate signature, writes a timestamped backup, and changes only the 15 bytes that disable the unsafe cross-dispatch grid cache. It refuses unknown executables and is idempotent. This preserves all other bytes, including the Extra Shadows menu row and its behavior.
 
 ```powershell
 .\Install-Volumetric-Crash-Compatibility.ps1 -GamePath "C:\Games\TLOU-Remastered-windows"
