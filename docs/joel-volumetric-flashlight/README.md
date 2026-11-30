@@ -28,6 +28,10 @@ The screenshots are from the contributor's Windows test installation. The additi
 5. Write the volumetric range fraction, angle fraction and chosen density at descriptor offsets `0xA0`, `0xA4` and `0xA8`. Tag the copied descriptor to identify it inside the spotlight builder. A second byte-checked hook at `0xA64997` loads the chosen density directly for this tagged projector, while other lights continue through the native view gate and fade.
 6. Keep the normal cone dimensions across scripted transitions. For the specific reduced projector profile observed after the window in Tommy's Dam, compensate the measured 30% power and 5% RGB scales. Clamp those values to their normal reference so the adjustment preserves the flashlight's ramps and avoids boosting the reduced profile beyond normal output.
 
+## GPU stability
+
+The grid is computed directly after every compatible volumetric line-sampler dispatch. It deliberately does not reuse or copy a grid image between dispatches. That cache could replace an image whose earlier Vulkan work was still in flight when a later scene selected a different format, which led to an invalid NVIDIA driver access in a late-game scene. Computing the same grid directly keeps the beam descriptor, cone geometry, RGB compensation and the Low, Medium and High densities unchanged while keeping the image lifetime owned by the original dispatch.
+
 ## Apply and build
 
 From a clean checkout of the port at the PR base, apply the supplied source patch or check out the PR branch. Initialize the pinned submodules and follow the port's Windows build guide. The commands below assume an MSYS2 CLANG64 shell with the documented dependencies installed.
@@ -39,4 +43,4 @@ git submodule update --init --recursive
 bash gow3_pc/build.sh
 ```
 
-Use the game's **PC Settings** menu to check all four values. With the same camera and player position, compare Off with the base build, then move from Low to High and check the beam contribution. Restart the game and confirm that the setting persists. In Tommy's Dam, compare the enabled beam before and after the window and after a checkpoint restart. The hook offsets were identified on CUSA00552 01.11. Validate the byte signatures and descriptor layout independently before using them on another guest revision.
+Use the game's **PC Settings** menu to check all four values. With the same camera and player position, compare Off with the base build, then move from Low to High and check the beam contribution. Restart the game and confirm that the setting persists. In Tommy's Dam, compare the enabled beam before and after the window and after a checkpoint restart. Also test an enabled level through the late-game transition that previously crashed: the grid must continue rendering and the process must remain running. The hook offsets were identified on CUSA00552 01.11. Validate the byte signatures and descriptor layout independently before using them on another guest revision.
