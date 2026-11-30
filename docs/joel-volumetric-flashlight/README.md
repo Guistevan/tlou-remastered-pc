@@ -32,6 +32,18 @@ The screenshots are from the contributor's Windows test installation. The additi
 
 The grid is computed directly after every compatible volumetric line-sampler dispatch. It deliberately does not reuse or copy a grid image between dispatches. That cache could replace an image whose earlier Vulkan work was still in flight when a later scene selected a different format, which led to an invalid NVIDIA driver access in a late-game scene. Computing the same grid directly keeps the beam descriptor, cone geometry, RGB compensation and the Low, Medium and High densities unchanged while keeping the image lifetime owned by the original dispatch.
 
+## Compatibility update for existing installations
+
+The release also provides `TLOU-Remastered-Correcao-Crash-Volumetrica-Compativel.zip` for installations that already combine this feature with **Enable Extra Shadows**, the volumetric hard-edge correction, or other compatible executable changes. Do not copy the full flashlight executable over such an installation: that would replace features supplied by the other executable.
+
+Instead, run `Install-Volumetric-Crash-Compatibility.ps1` from the compatibility ZIP with `-GamePath` pointing to the game directory. The installer verifies the exact known cache-gate signature, writes a timestamped backup, and changes only the 15 bytes that disable the unsafe cross-dispatch grid cache. It refuses unknown executables and is idempotent. This preserves all other bytes, including the Extra Shadows menu row and its behavior.
+
+```powershell
+.\Install-Volumetric-Crash-Compatibility.ps1 -GamePath "C:\Games\TLOU-Remastered-windows"
+```
+
+If PowerShell blocks local scripts, run `Set-ExecutionPolicy -Scope Process Bypass` in that PowerShell window and run the installer again. The backup is written below `gow3_pc\out\.volumetric-crash-fix-backups`.
+
 ## Apply and build
 
 From a clean checkout of the port at the PR base, apply the supplied source patch or check out the PR branch. Initialize the pinned submodules and follow the port's Windows build guide. The commands below assume an MSYS2 CLANG64 shell with the documented dependencies installed.
