@@ -918,6 +918,31 @@ static int is_barrel_palette(const float color[3]) {
            color[1] >= color[0] * 0.49f && color[1] <= color[0] * 0.65f;
 }
 
+/* Authored fire effect origins in lak-town-fx-ingame14.pak. */
+static int is_lakeside_barrel_position(const float position[3]) {
+    static const float origins[][3] = {
+        {-505.016602f, 0.661699f, -439.837189f},
+        {-557.126587f, 0.255035f, -442.330811f},
+        {-524.662292f, 3.659486f, -410.228912f},
+        {-588.111572f, 5.578226f, -361.399414f},
+        {-608.577026f, 6.786391f, -360.191589f},
+        {-710.994324f, 2.927475f, -220.916595f},
+        {-690.233826f, 4.636573f, -254.153198f},
+        {-677.685425f, 4.727526f, -246.191498f},
+        {-573.739319f, 7.072134f, -398.231812f},
+        {-729.915283f, 6.816064f, -219.446793f},
+        {-628.357788f, 10.569020f, -311.015808f},
+        {-633.820923f, 6.515760f, -315.919586f},
+    };
+    for (unsigned i = 0; i < sizeof(origins) / sizeof(*origins); ++i) {
+        const float dx = position[0] - origins[i][0];
+        const float dy = position[1] - origins[i][1];
+        const float dz = position[2] - origins[i][2];
+        if (dx * dx + dz * dz <= 0.25f && fabsf(dy) <= 1.5f) return 1;
+    }
+    return 0;
+}
+
 /* A barrel's enlarged point light can reach the view after the original
  * emitter has been culled. Let the point-light builder test the new bounds. */
 static ABI int barrel_needs_view_test(const unsigned char *source) {
@@ -972,6 +997,18 @@ static void configure_lantern_shadow(unsigned char *point, uint32_t flags) {
 }
 
 /* Exterior emitter positions measured in the nighttime escape scene. */
+static void apply_barrel_source_color(unsigned char *point, const float source[3]) {
+    if (!source || source[0] <= 0.0f) return;
+    float profile[3];
+    memcpy(profile, point + 0x10, sizeof(profile));
+    /* Retain the authored hue. Match the shadow profile's linear luminance
+     * so a different source RGB scale does not change the light strength. */
+    const float luma = 0.2126f * source[0] + 0.7152f * source[1] + 0.0722f * source[2];
+    const float target = 0.2126f * profile[0] + 0.7152f * profile[1] + 0.0722f * profile[2];
+    for (unsigned i = 0; i < 3; ++i) profile[i] = (source[i] / luma) * target;
+    memcpy(point + 0x10, profile, sizeof(profile));
+}
+
 static const float escape_barrel_emitters[][3] = {
     {-300.644f, 0.093f, 270.697f},
     {-299.792f, 0.093f, 263.561f},
@@ -993,6 +1030,7 @@ static int is_escape_barrel_emitter(const float origin[4]) {
  * authored volume temporarily stops contributing to the view. */
 static _Thread_local struct {
     float positions[64][3];
+    float source_colors[64][3];
     unsigned count;
 } nearby_barrels;
 
@@ -1001,16 +1039,25 @@ static float light_distance_squared(const float a[3], const float b[3]) {
     return dx * dx + dy * dy + dz * dz;
 }
 
-static int register_barrel_for_view(const float origin[4]) {
+static int register_barrel_for_view(const float origin[4], const float source_color[3]) {
     if (!anchor_views_installed) return 0;
     if (!trace_dynamic_barrels_only && is_escape_barrel_emitter(origin)) return 1;
     for (unsigned i = 0; i < nearby_barrels.count; ++i) {
-        if (light_distance_squared(nearby_barrels.positions[i], origin) < 0.03f * 0.03f) return 1;
+        if (light_distance_squared(nearby_barrels.positions[i], origin) < 0.03f * 0.03f) {
+            if (source_color)
+                memcpy(nearby_barrels.source_colors[i], source_color, 3 * sizeof(float));
+            return 1;
+        }
     }
     if (nearby_barrels.count == sizeof(nearby_barrels.positions) / sizeof(*nearby_barrels.positions)) {
         return 0;
     }
-    memcpy(nearby_barrels.positions[nearby_barrels.count++], origin, 3 * sizeof(float));
+    const unsigned index = nearby_barrels.count++;
+    memcpy(nearby_barrels.positions[index], origin, 3 * sizeof(float));
+    if (source_color)
+        memcpy(nearby_barrels.source_colors[index], source_color, 3 * sizeof(float));
+    else
+        memset(nearby_barrels.source_colors[index], 0, 3 * sizeof(float));
     return 1;
 }
 
@@ -1032,7 +1079,13 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
             fabsf(color[2] - color[0] * 0.3260f) < color[0] * 0.003f;
         /* The barrel's exterior light has no blue channel. */
         const int barrel_palette = is_barrel_palette(color);
-        const int barrel = barrel_palette && light_type == 1 && radius >= 0.8f;
+        float position[3];
+        memcpy(position, point, sizeof(position));
+        const int lakeside_barrel = (light_type == 1 || (light_type == 3 && !molotov)) &&
+            color[0] > color[1] && color[1] > color[2] && color[2] >= 0.0f &&
+            is_lakeside_barrel_position(position);
+        const int barrel = radius >= 0.8f &&
+            ((barrel_palette && light_type == 1) || lakeside_barrel);
         const int barrel_fill = barrel_palette && light_type == 3 &&
             radius >= 0.30f && radius <= 0.55f;
         /* Tommy's Dam uses two authored palettes for the same kerosene prop. */
@@ -1045,8 +1098,6 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
         if (trace_fire_shadow_selection && color[0] > 0.0f &&
             color[1] > color[0] * 0.3f && color[1] < color[0] * 0.99f &&
             color[2] < color[0] * 0.78f) {
-            float position[3];
-            memcpy(position, point, sizeof(position));
             fprintf(stderr, "FireShadow input selected=%d flags=%08x view=%p mask=%x pos=%.3f %.3f %.3f rgb=%.6f %.6f %.6f radius=%.4f atlas=%u\n",
                     promote, flags, view, (unsigned)mask, position[0], position[1], position[2],
                     color[0], color[1], color[2], radius,
@@ -1072,11 +1123,13 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
                 float origin[4];
                 memcpy(origin, point, sizeof(origin));
                 /* These scene lights are inserted in the per-view list below. */
-                if (register_barrel_for_view(origin)) return;
+                const float *source_color = lakeside_barrel ? color : NULL;
+                if (register_barrel_for_view(origin, source_color)) return;
                 origin[1] += 0.45f;
                 memset(adjusted, 0, sizeof(adjusted));
                 memcpy(adjusted, origin, sizeof(origin));
                 configure_lantern_shadow(adjusted, 0);
+                apply_barrel_source_color(adjusted, source_color);
                 submit(lights, view, adjusted, mask);
                 return;
             }
@@ -1133,8 +1186,12 @@ static ABI void *submit_anchored_shadows_for_view(void *view) {
     unsigned kept = 0;
     for (unsigned i = 0; i < nearby_barrels.count; ++i) {
         if (light_distance_squared(nearby_barrels.positions[i], eye) < 32.0f * 32.0f) {
-            if (kept != i) memcpy(nearby_barrels.positions[kept], nearby_barrels.positions[i],
-                                  sizeof(nearby_barrels.positions[0]));
+            if (kept != i) {
+                memcpy(nearby_barrels.positions[kept], nearby_barrels.positions[i],
+                       sizeof(nearby_barrels.positions[0]));
+                memcpy(nearby_barrels.source_colors[kept], nearby_barrels.source_colors[i],
+                       sizeof(nearby_barrels.source_colors[0]));
+            }
             ++kept;
         }
     }
@@ -1156,6 +1213,7 @@ static ABI void *submit_anchored_shadows_for_view(void *view) {
             const float origin[] = {position[0], position[1] + groups[group].height, position[2], 1.0f};
             memcpy(point, origin, sizeof(origin));
             configure_lantern_shadow(point, 0);
+            if (group == 2) apply_barrel_source_color(point, nearby_barrels.source_colors[i]);
             uint32_t before = 0, after;
             if (group != 0 && trace_fire_shadow_selection) memcpy(&before, lights, sizeof(before));
             submit(lights, view, point, 0);

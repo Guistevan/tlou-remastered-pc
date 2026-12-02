@@ -12,6 +12,12 @@ Enable the option under **Options → PC Settings → Display → Enable Extra S
 6. At `0xA63897`, recognize the original weapon workbench spotlight by its palette, 1.5-unit range and cone angles. Forward the authored light to `0xA63FF0` with spotlight shadow flag `0x100`, range 2.6 and 2.05× intensity. Its direction and cone stay authored. The matcher applies to workbench lamps using that profile throughout the game.
 7. In the Vulkan renderer, track indirect draws' reads of argument and count buffers after synchronization. Include indirect command reads in the read mask. Use the resolved texture descriptor after rebind and retain accumulated reader stages on same-layout reads. Leave the volumetric shader logic, constants and cache selection as provided by the port.
 
+### Snow chapter fire barrels
+
+The Cabin Resort variant matches warm point-light emitters near 12 authored fire-effect origins in the Lakeside Resort scene archive. It uses the same per-view shadow submission, height offset, radius and intensity as the existing barrels. The per-view cache carries the original RGB for these emitters, normalized to the shared profile's luminance, to keep the fire's yellow hue on the snow with Extra Shadows enabled. Other barrel and lantern profiles keep their existing colors.
+
+For an ON/OFF comparison, stand beside a lit barrel in Cabin Resort and keep the camera in place. With ON, look for a projected shadow on the ground while the illuminated snow retains the original warm hue. The combined Windows package was confirmed in game with this change and the Joel volumetric flashlight Transition Fix.
+
 ## Build and validate
 
 Integrate the source changes into the full port checkout and configure the Windows CMake/Ninja toolchain with the port dependencies. Run `ninja -C gow3_pc/out/gpu gow3-probe` from the root when that directory is your configured build. Use the result with a CUSA00552 01.11 installation and retain the installed volumetric shader cache.
@@ -20,7 +26,9 @@ Compare ON/OFF at a Molotov fire, a barrel, both lantern models and a weapon wor
 
 ## Windows reference package
 
-Close the game and launcher, back up `gow3_pc/out/gow3-probe.exe`, then replace it with the executable from the companion ZIP. Keep the existing game files and shader cache. Relaunch and select **Enable Extra Shadows** in PC Settings. Restore the backup to uninstall. The package contains its checksum, Portuguese installation and integration instructions, and the reference screenshots. It comes from the visually tested Windows build shown below.
+[Download TLOU-Remastered-Sombras-Extras-PR.zip](https://github.com/Guistevan/tlou-remastered-pc/releases/download/extra-shadows-pr-245/TLOU-Remastered-Sombras-Extras-PR.zip)
+
+The ZIP contains the combined Windows executable and uses the DLLs from **Joel Volumetric Flashlight Windows 0.6.0 Transition Fix**. Close the game and launcher, back up `gow3_pc/out/gow3-probe.exe`, then extract and drag the ZIP's `gow3_pc` folder into the game folder. Relaunch and select **Enable Extra Shadows** in PC Settings. Restore the backup to uninstall.
 
 ## Visual comparison
 
