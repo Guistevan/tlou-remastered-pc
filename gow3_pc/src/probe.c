@@ -907,25 +907,37 @@ static int install_jump(uint64_t at, unsigned length, unsigned char *stub) {
  * by the spotlight builder and tags the copy made here for the volumetric view check. */
 static const uint32_t player_spotlight_flag = UINT32_C(0x00400000);
 static const uint32_t player_volumetric_tag = UINT32_C(0x80000000);
+static uintptr_t player_volume_camera;
 
 static ABI void submit_player_spotlight(void *lights, void *view, const unsigned char *spot, int mask) {
     typedef void (ABI *SubmitSpotlight)(void *, void *, const unsigned char *, int);
     SubmitSpotlight submit = (SubmitSpotlight)(image + 0xA63FF0);
     const int level = gow3gpu_pc_setting(GOW3_PC_VOLUMETRIC_FLASHLIGHT);
     uint32_t flags;
+    float pullback, projector[5];
     memcpy(&flags, spot + 0x54, sizeof(flags));
-    if (level == 0 || !(flags & player_spotlight_flag)) {
+    if (flags & player_spotlight_flag) {
+        uintptr_t camera = 0;
+        if (level > 0 && level <= 3 && view)
+            memcpy(&camera, (const unsigned char *)view + 0x10, sizeof(camera));
+        __atomic_store_n(&player_volume_camera, camera, __ATOMIC_RELAXED);
+    }
+    memcpy(&pullback, image + 0x181AE94, sizeof(pullback));
+    memcpy(projector, spot + 0x40, sizeof(projector));
+    if (level <= 0 || level > 3 || !(flags & player_spotlight_flag)) {
         submit(lights, view, spot, mask);
         return;
     }
+    const int joel_profile =
+        projector[0] - pullback > 14.99f && projector[0] - pullback < 15.01f &&
+        projector[3] > 0.5890f && projector[3] < 0.5891f &&
+        projector[4] > 0.3926f && projector[4] < 0.3928f;
 
     _Alignas(16) unsigned char adjusted[0xC0];
-    float origin[3], direction[3], pullback, projector[5];
+    float origin[3], direction[3];
     memcpy(adjusted, spot, sizeof(adjusted));
     memcpy(origin, spot, sizeof(origin));
     memcpy(direction, spot + 0x20, sizeof(direction));
-    memcpy(&pullback, image + 0x181AE94, sizeof(pullback));
-    memcpy(projector, spot + 0x40, sizeof(projector));
     /* The volume pass uses the projector apex even when its near plane is set.
      * Put the apex at the lens and compensate the projected radius at 3 m. */
     for (unsigned i = 0; i < 3; ++i) origin[i] += direction[i] * pullback;
@@ -938,9 +950,7 @@ static ABI void submit_player_spotlight(void *lights, void *view, const unsigned
     };
     /* The reduced projector profile scales the angles by 0.75, the power by 0.3
      * and the RGB passed to the volume pass by 0.05. Preserve the native ramps. */
-    if (projector[0] - pullback > 14.99f && projector[0] - pullback < 15.01f &&
-        projector[3] > 0.5890f && projector[3] < 0.5891f &&
-        projector[4] > 0.3926f && projector[4] < 0.3928f) {
+    if (joel_profile) {
         float power = projector[1] / 0.3f;
         if (power > 1.0f) power = 1.0f;
         memcpy(adjusted + 0x44, &power, sizeof(power));
@@ -952,6 +962,15 @@ static ABI void submit_player_spotlight(void *lights, void *view, const unsigned
             if (color[i] > normal_color[i]) color[i] = normal_color[i];
         }
         memcpy(adjusted + 0x10, color, sizeof(color));
+    }
+    /* Streaming views can also use the full-angle projector at one tenth
+     * power. Match that authored profile precisely and preserve its ramps. */
+    if (fabsf(projector[0] - pullback - 20.0f) < 0.01f &&
+        fabsf(projector[3] - 0.78539816f) < 0.0001f &&
+        fabsf(projector[4] - 0.52359878f) < 0.0001f &&
+        fabsf(projector[1] - 0.1f) < 0.0001f) {
+        const float power = 1.0f;
+        memcpy(adjusted + 0x44, &power, sizeof(power));
     }
     memcpy(adjusted + 0x40, &range, sizeof(range));
     memcpy(adjusted + 0x4C, angles, sizeof(angles));
@@ -1000,7 +1019,51 @@ static int install_player_volumetric_gate(unsigned char *stub, Segment *segments
     memcpy(stub + 45, &fade, sizeof(fade));
     memcpy(stub + 75, &resume, sizeof(resume));
     memcpy(stub + 83, image + threshold_at, sizeof(float));
-    return install_jump(at, (unsigned)(density_at - at), stub);
+    const uint64_t eligibility_at = 0xA649F6;
+    static const unsigned char eligibility_original[] = {0x41,0x89,0x44,0x24,0x6c};
+    if (!mapped(segments, count, eligibility_at, sizeof(eligibility_original)) ||
+        memcmp(image + eligibility_at, eligibility_original, sizeof(eligibility_original)))
+        return 0;
+    /* Keep the volume bit on the mod's tagged primary projector only. */
+    static const unsigned char eligibility_code[] = {
+        0xf6,0x43,0x57,0x80, 0x74,0x0b,
+        0xf6,0x43,0x56,0x40, 0x74,0x05,
+        0x0d,0x80,0x00,0x00,0x00,
+        0x41,0x89,0x44,0x24,0x6c,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+    };
+    unsigned char *const eligibility_stub = stub + 128;
+    const uint64_t eligibility_resume = (uintptr_t)(image + eligibility_at + sizeof(eligibility_original));
+    memcpy(eligibility_stub, eligibility_code, sizeof(eligibility_code));
+    memcpy(eligibility_stub + 28, &eligibility_resume, sizeof(eligibility_resume));
+    const uint64_t collect_at = 0xB17888;
+    static const unsigned char collect_original[] = {
+        0x80,0xb8,0x15,0x02,0x00,0x00,0x00, 0x0f,0x84,0x4e,0x58,0x00,0x00,
+    };
+    if (!mapped(segments, count, collect_at, sizeof(collect_original)) ||
+        memcmp(image + collect_at, collect_original, sizeof(collect_original)))
+        return 0;
+    /* Continue the local volume pass for the camera that submitted Joel's
+     * enabled projector. Keep the guest's native camera flag untouched. */
+    static const unsigned char collect_code[] = {
+        0x80,0xb8,0x15,0x02,0x00,0x00,0x00, 0x75,0x13,
+        0x50, 0x48,0xa1,0,0,0,0,0,0,0,0,
+        0x48,0x39,0x04,0x24, 0x58, 0x75,0x0f,
+        0x90,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+    };
+    unsigned char *const collect_stub = stub + 192;
+    const uint64_t camera_slot = (uintptr_t)&player_volume_camera;
+    const uint64_t collect_resume = (uintptr_t)(image + 0xB17895);
+    const uint64_t collect_skip = (uintptr_t)(image + 0xB1D0E3);
+    memcpy(collect_stub, collect_code, sizeof(collect_code));
+    memcpy(collect_stub + 12, &camera_slot, sizeof(camera_slot));
+    memcpy(collect_stub + 34, &collect_resume, sizeof(collect_resume));
+    memcpy(collect_stub + 48, &collect_skip, sizeof(collect_skip));
+    return install_jump(collect_at, sizeof(collect_original), collect_stub) &&
+           install_jump(at, (unsigned)(density_at - at), stub) &&
+           install_jump(eligibility_at, sizeof(eligibility_original), eligibility_stub);
 }
 
 /* A page for hook stubs within relative-jump range of the image (the image sits below 2 GiB with
@@ -1273,21 +1336,39 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
             commentary_at = UINT64_MAX;
         }
     }
-    const uint64_t spotlight_call = 0x32242;
-    static const unsigned char original_spotlight_call[] = {0xe8,0xa9,0x1d,0xa3,0x00};
-    if (options && mapped(segments, count, spotlight_call, sizeof(original_spotlight_call)) &&
-        mapped(segments, count, 0xA63FF0, 1) && mapped(segments, count, 0x181AE94, sizeof(float)) &&
-        !memcmp(image + spotlight_call, original_spotlight_call, sizeof(original_spotlight_call))) {
+    /* The game has several spotlight submissions with this descriptor layout.  The
+     * active one changes during streamed scenes, including the University.  Hook every
+     * compatible submission; submit_player_spotlight leaves every non-Joel projector
+     * untouched, so this widens coverage without changing other lights. */
+    static const struct {
+        uint64_t at;
+        unsigned char original[5];
+    } spotlight_calls[] = {
+        {0x32242, {0xe8,0xa9,0x1d,0xa3,0x00}},
+        {0x323FC, {0xe8,0xef,0x1b,0xa3,0x00}},
+        {0x3257F, {0xe8,0x6c,0x1a,0xa3,0x00}},
+    };
+    if (options && mapped(segments, count, 0xA63FF0, 1) &&
+        mapped(segments, count, 0x181AE94, sizeof(float))) {
         unsigned char *stub = stubs + FLASHLIGHT_STUB;
         const uint64_t target = (uintptr_t)submit_player_spotlight;
+        int installed = 0;
         stub[0] = 0x48; stub[1] = 0xb8; /* movabs rax, target */
         memcpy(stub + 2, &target, sizeof(target));
         stub[10] = 0xff; stub[11] = 0xe0; /* jmp rax, keeping the CALL's return address */
-        if (install_jump(spotlight_call, sizeof(original_spotlight_call), stub)) {
-            image[spotlight_call] = 0xe8;
+        for (unsigned i = 0; i < sizeof(spotlight_calls) / sizeof(spotlight_calls[0]); ++i) {
+            const uint64_t at = spotlight_calls[i].at;
+            if (mapped(segments, count, at, sizeof(spotlight_calls[i].original)) &&
+                !memcmp(image + at, spotlight_calls[i].original, sizeof(spotlight_calls[i].original)) &&
+                install_jump(at, sizeof(spotlight_calls[i].original), stub)) {
+                image[at] = 0xe8;
+                ++installed;
+            }
+        }
+        if (installed) {
             puts("TLOU_FLASHLIGHT_MENU_V1");
             if (install_player_volumetric_gate(stubs + FLASHLIGHT_GATE_STUB, segments, count))
-                puts("Joel flashlight: standard cone and selected density; reduced projector RGB compensated");
+                puts("Joel flashlight: all player submissions, standard cone and selected density");
         }
     }
     protect(stubs, page_size, 5);

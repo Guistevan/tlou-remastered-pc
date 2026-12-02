@@ -28,6 +28,14 @@ The screenshots are from the contributor's Windows test installation. The additi
 5. Write the volumetric range fraction, angle fraction and chosen density at descriptor offsets `0xA0`, `0xA4` and `0xA8`. Tag the copied descriptor to identify it inside the spotlight builder. A second byte-checked hook at `0xA64997` loads the chosen density directly for this tagged projector, while other lights continue through the native view gate and fade.
 6. Keep the normal cone dimensions across scripted transitions. For the specific reduced projector profile observed after the window in Tommy's Dam, compensate the measured 30% power and 5% RGB scales. Clamp those values to their normal reference so the adjustment preserves the flashlight's ramps and avoids boosting the reduced profile beyond normal output.
 
+## Beam persistence across areas
+
+The runtime checks all three submissions inside the player flashlight routine. It keeps the local-volume pass available for the camera that submitted Joel's enabled projector when the scene would otherwise skip that pass. The guest camera flag and unrelated spotlight submission sites are left intact.
+
+The snowy exterior uses a full-angle projector profile at 10% power. The enabled flashlight compensates that specific profile on the copied descriptor. Low, Medium and High keep their existing density settings. Off submits the original descriptor.
+
+The updated Windows build was tested in the University courtyard, in the exterior at Lakeside Resort and across additional chapters. For a regression check, turn the flashlight on, cross between an interior and an exterior, and aim at a nearby surface to check the volume. Cycle through the four settings in PC Settings.
+
 ## GPU stability
 
 The grid is computed directly after every compatible volumetric line-sampler dispatch. It deliberately does not reuse or copy a grid image between dispatches. That cache could replace an image whose earlier Vulkan work was still in flight when a later scene selected a different format, which led to an invalid NVIDIA driver access in a late-game scene. Computing the same grid directly keeps the beam descriptor, cone geometry, RGB compensation and the Low, Medium and High densities unchanged while keeping the image lifetime owned by the original dispatch.
