@@ -1077,11 +1077,25 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
         const int molotov = light_type == 3 && radius > 1.5f && color[0] > 0.0f &&
             fabsf(color[1] - color[0] * 0.55068f) < color[0] * 0.003f &&
             fabsf(color[2] - color[0] * 0.3260f) < color[0] * 0.003f;
+        /* Rifle and shotgun flashes share this RGB ratio. The shotgun's
+         * emitter reached 5.48 units in the photo-mode capture. */
+        float power;
+        memcpy(&power, point + 0x34, sizeof(power));
+        const int muzzle_flash = light_type == 3 && radius >= 4.5f && radius <= 6.0f &&
+            power == 1.0f && color[0] > 0.0f &&
+            fabsf(color[1] - color[0] * 0.86134f) < color[0] * 0.002f &&
+            fabsf(color[2] - color[0] * 0.68000f) < color[0] * 0.002f;
+        /* The short-range moving flame emitters keep a stable hue. */
+        const int flamethrower = light_type == 3 && radius >= 1.75f && radius <= 2.5f &&
+            power == 1.0f && color[0] > 0.0f &&
+            fabsf(color[1] - color[0] * 0.56710f) < color[0] * 0.002f &&
+            fabsf(color[2] - color[0] * 0.23600f) < color[0] * 0.002f;
         /* The barrel's exterior light has no blue channel. */
         const int barrel_palette = is_barrel_palette(color);
         float position[3];
         memcpy(position, point, sizeof(position));
-        const int lakeside_barrel = (light_type == 1 || (light_type == 3 && !molotov)) &&
+        const int lakeside_barrel = (light_type == 1 ||
+            (light_type == 3 && !molotov && !muzzle_flash && !flamethrower)) &&
             color[0] > color[1] && color[1] > color[2] && color[2] >= 0.0f &&
             is_lakeside_barrel_position(position);
         const int barrel = radius >= 0.8f &&
@@ -1094,7 +1108,7 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
               fabsf(color[2] - 0.4f) < 0.0001f) ||
              (fabsf(color[0] - 1.0f) < 0.0001f && fabsf(color[1] - 0.758f) < 0.0001f &&
               fabsf(color[2] - 0.5f) < 0.0001f));
-        const int promote = molotov || barrel || kerosene_lantern;
+        const int promote = molotov || muzzle_flash || flamethrower || barrel || kerosene_lantern;
         if (trace_fire_shadow_selection && color[0] > 0.0f &&
             color[1] > color[0] * 0.3f && color[1] < color[0] * 0.99f &&
             color[2] < color[0] * 0.78f) {

@@ -18,6 +18,12 @@ The Cabin Resort variant matches warm point-light emitters near 12 authored fire
 
 For an ON/OFF comparison, stand beside a lit barrel in Cabin Resort and keep the camera in place. With ON, look for a projected shadow on the ground while the illuminated snow retains the original warm hue. The combined Windows package was confirmed in game with this change and the Joel volumetric flashlight Transition Fix.
 
+### Rifle, shotgun and flamethrower lights
+
+The point-light hook recognizes rifle and shotgun flashes by their shared RGB ratio and the flamethrower by its separate warm RGB ratio. The type, power and radius checks classify the emitters. The shadow flag and fade are applied to a copy of the descriptor, preserving the original color, intensity, range and timing.
+
+Compare ON and OFF in Photo Mode during a shot from each weapon. Keep the same scene and expose a nearby floor or wall behind a character or prop so the projected shadow can be seen. The combined Windows ZIP was confirmed in game with all three effects.
+
 ## Build and validate
 
 Integrate the source changes into the full port checkout and configure the Windows CMake/Ninja toolchain with the port dependencies. Run `ninja -C gow3_pc/out/gpu gow3-probe` from the root when that directory is your configured build. Use the result with a CUSA00552 01.11 installation and retain the installed volumetric shader cache.
