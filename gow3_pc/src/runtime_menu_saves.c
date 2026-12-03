@@ -26,7 +26,32 @@ static char labels[MAX_ROWS][LABEL_SIZE], names[MAX_ROWS][LABEL_SIZE], dates[MAX
  * the game's Chapters list it belongs to (-1: none found; AREA_UNKNOWN: not looked up yet). */
 enum { AREA_UNKNOWN = -2 };
 static char chapters[MAX_ROWS][LABEL_SIZE];
+/* The rest of its detail: completion and play time, collectibles (lines). */
+static char details[MAX_ROWS][LABEL_SIZE * 2];
 static uint32_t subchapter_text[MAX_ROWS];
+/* Its sub-chapter's place in the story (-1: none, as COMPLETE): its picture. The 29 sub-chapters'
+ * text ids in story order (the Chapters list's areas, each area's sub-chapters as the game lists
+ * them), and the game's image id of the first one's picture. */
+static int subchapter_index[MAX_ROWS];
+static const uint32_t subchapter_order[] = {
+    0xe2db0a5du,                                         /* Hometown: Prologue */
+    0xef982c84u, 0xeb593133u, 0xf51e6136u, 0xf1df7c81u, /* The Quarantine Zone */
+    0xfc9c5a58u, 0xf85d47efu, 0xc012fa52u, 0xc4d3e7e5u, /* The Outskirts */
+    0xc3132d87u, 0xc7d23030u, 0xca9116e9u, 0xce500b5eu, /* Bill's Town */
+    0xd0175b5bu, 0xd4d646ecu, 0xd9956035u, 0xdd547d82u, /* Pittsburgh */
+    0xe51bc03fu, 0xe1dadd88u,                            /* The Suburbs */
+    0xb1f87254u, 0xb5396fe3u,                            /* Tommy's Dam */
+    0xb87a493au, 0xbcbb548du,                            /* The University */
+    0xa2fc0488u, 0xa63d193fu,                            /* Lakeside Resort */
+    0xab7e3fe6u, 0xafbf2251u,                            /* Bus Depot */
+    0x97f09fecu,                                         /* The Firefly Lab: The Hospital */
+    0x9331825bu,                                         /* Jackson: Epilogue */
+};
+enum { SUBCHAPTER_COUNT = sizeof(subchapter_order) / sizeof(subchapter_order[0]) };
+/* Left Behind's areas come after the game's 12 (the Chapters list in Left Behind shows its own
+ * table, rows 0-5, and its own art, shot-chapters-spdlc1.tga, those rows in the same cells). */
+enum { LB_AREA_FIRST = 12, LB_AREAS = 6 };
+#define SUBCHAPTER_IMAGE_FIRST 0x38u
 static int areas[MAX_ROWS];
 /* The game had no picture for the row's area (its Chapters art is not loaded, as in the pause
  * menu): the overlay draws the save's own picture where the game's would be. */
@@ -43,7 +68,14 @@ static _Alignas(16) int32_t selected;
  *   a row's press closes the page with the game's back() (SETTLING); once the main page has been
  *   on top for SETTLE_FRAMES updates, LOAD GAME is dispatched again (as the game's own save
  *   callback 0x309900 does) and the dialog it opens is answered with the chosen save at once. */
-enum { CLOSED, ASKED, OPEN, SETTLING };
+enum { CLOSED, ASKED, OPEN, SETTLING, ASKING, CONFIRMED };
+/* Saving over a save: the game's Yes/No page on top of ours (ASKING; No closes it, back to OPEN);
+ * its Yes (CONFIRMED): the update closes that page with back(), then the row is chosen as above. */
+typedef ABI void (*ConfirmOpen)(void *menu, uint32_t title, uint32_t yes_label, uint32_t yes_button,
+                                uint32_t no_label, uint32_t no_button, uint32_t extra);
+static ConfirmOpen confirm_open;
+static int asked_row, confirm_closing, asked_seen, asked_frames;
+enum { ASK_FRAMES = 30 };
 enum { SETTLE_FRAMES = 15 };
 /* The button the dialog came from (Load Game, Save Game, ...): pressed again after a choice. */
 static atomic_uint last_button, origin_button;
@@ -52,13 +84,41 @@ static atomic_int pressed = -1, chosen = -1;
 static int seen_page, settle;
 static void *_Atomic open_menu;
 
-/* The page on top of the menu's page stack (its hash), read on the menu's update. */
-static uint32_t top_page(const unsigned char *menu) {
-    if (!menu) return 0;
+/* A new game's or a chapter's save list (its dialog comes from the difficulty choice) can go on
+ * without saving, as Back did in the overlay list: the game then asks "Auto-save will be
+ * disabled until you manually save. Start ... without saving?". The page shows it in its footer
+ * as the game's Square prompt (the page flag the cinematics' SUBTITLES prompt uses, its text from
+ * the text hook), and Square on the page (the pad as the game read it) chooses it. */
+#define BUTTON_NEW_GAME_DIFFICULTY 0xd8e3038bu
+#define PAD_SQUARE 0x8000u
+enum { PAGE_OBJECT_FLAGS = 0xa8 };
+#define PAGE_FLAG_SQUARE_PROMPT 0x10000000u
+static atomic_int no_save;
+static uint32_t previous_buttons;
+/* The footer's Triangle prompt off (read by the footer's stub): set while our page is on top. */
+static int hide_commentary;
+const int *runtime_menu_saves_commentary_flag(void) { return &hide_commentary; }
+
+/* The page object on top of the menu's page stack, read on the menu's update. */
+static unsigned char *top_page_object(const unsigned char *menu) {
+    if (!menu) return NULL;
     const int32_t top = (int32_t)gow3_menu_u32(menu + GOW3_MENU_PAGE_TOP);
-    if (top < 0 || top >= GOW3_MENU_PAGE_STACK_SIZE) return 0;
-    const unsigned char *page = (const unsigned char *)(uintptr_t)gow3_menu_u64(menu + GOW3_MENU_PAGE_STACK + 8 * top);
+    if (top < 0 || top >= GOW3_MENU_PAGE_STACK_SIZE) return NULL;
+    return (unsigned char *)(uintptr_t)gow3_menu_u64(menu + GOW3_MENU_PAGE_STACK + 8 * top);
+}
+/* Its hash. */
+static uint32_t top_page(const unsigned char *menu) {
+    const unsigned char *page = top_page_object(menu);
     return page ? gow3_menu_u32(page + GOW3_MENU_PAGE_OBJECT_HASH) : 0;
+}
+
+/* The row is chosen: the page closes with back(), the update presses the button again. */
+static void choose(void *menu, int row) {
+    atomic_store(&pressed, row);
+    settle = 0;
+    atomic_store(&state, SETTLING);
+    gow3gpu_preview_show(-1);
+    if (page_back && menu) page_back(menu, 0);
 }
 
 void runtime_menu_saves_set_navigation(void *open, void *back, void *dispatcher) {
@@ -107,6 +167,7 @@ ABI void runtime_menu_saves_update(void *menu, uint32_t unused) {
     const int st = atomic_load(&state);
     if (st == ASKED) {
         seen_page = 0;
+        previous_buttons = runtime_pad_buttons();
         atomic_store(&paused, in_game(menu));
         atomic_store(&open_menu, menu);
         atomic_store(&state, OPEN);
@@ -117,20 +178,65 @@ ABI void runtime_menu_saves_update(void *menu, uint32_t unused) {
     }
     if (menu != atomic_load(&open_menu)) return;
     const int on_top = top_page(menu) == GOW3_MENU_SAVES_PAGE;
+    __atomic_store_n(&hide_commentary, st == OPEN && on_top && atomic_load(&no_save), __ATOMIC_RELAXED);
+    if (st == ASKING) {
+        /* The question opens on the menu's next updates; ours on top again once it was seen
+         * (or if it never came): No closed it. */
+        if (top_page(menu) == GOW3_MENU_CONFIRM_PAGE) asked_seen = 1;
+        else if (on_top && (asked_seen || ++asked_frames > ASK_FRAMES)) {
+            puts("Menu: save list, not overwritten");
+            atomic_store(&state, OPEN);
+        }
+        return;
+    }
+    if (st == CONFIRMED) {
+        if (on_top) {
+            printf("Menu: save list row %d, overwrite confirmed\n", asked_row);
+            choose(menu, asked_row);
+        } else if (top_page(menu) == GOW3_MENU_CONFIRM_PAGE && !confirm_closing && page_back) {
+            confirm_closing = 1;
+            page_back(menu, 0);
+        }
+        return;
+    }
     if (st == OPEN) {
         if (on_top) seen_page = 1;
         else if (seen_page) { /* Back: left without a choice */
             atomic_store(&state, CLOSED);
-            gow3gpu_preview_show(-1);
+            gow3gpu_preview_begin(NULL, 0); /* the rows' pictures go */
             return;
         }
-        show_preview(on_top);
+        /* The menu's state (menu+8): 0xc while it is on screen; Start closes it (5, then 0 while
+         * the game runs, our page staying on top of its stack) and opens it again (3, then 0xc). */
+        const int shown = on_top && gow3_menu_u32((const unsigned char *)menu + GOW3_MENU_STATE) == GOW3_MENU_STATE_SHOWN;
+        if (on_top) {
+            /* The footer's Square prompt only on a save list that can go on without saving (the
+             * page is the same for the others). */
+            unsigned char *page = top_page_object(menu);
+            const uint32_t flags = gow3_menu_u32(page + PAGE_OBJECT_FLAGS);
+            const uint32_t want = atomic_load(&no_save) ? flags | PAGE_FLAG_SQUARE_PROMPT : flags & ~PAGE_FLAG_SQUARE_PROMPT;
+            if (want != flags) memcpy(page + PAGE_OBJECT_FLAGS, &want, 4);
+        }
+        const uint32_t buttons = runtime_pad_buttons();
+        const int square = (buttons & PAD_SQUARE) && !(previous_buttons & PAD_SQUARE);
+        previous_buttons = buttons;
+        if (shown && square && atomic_load(&no_save)) {
+            atomic_store(&pressed, GOW3_MENU_SAVES_NO_SAVE);
+            settle = 0;
+            atomic_store(&state, SETTLING);
+            gow3gpu_preview_show(-1);
+            if (page_back) page_back(menu, 0);
+            puts("Menu: save list, continue without saving");
+            return;
+        }
+        show_preview(shown);
     } else if (st == SETTLING) {
         gow3gpu_preview_show(-1);
         if (on_top) settle = 0;
         else if (++settle >= SETTLE_FRAMES) {
             atomic_store(&chosen, atomic_load(&pressed));
             atomic_store(&state, CLOSED);
+            gow3gpu_preview_begin(NULL, 0); /* the rows' pictures go */
             printf("Menu: save list row %d chosen, button %#x again\n", atomic_load(&chosen), atomic_load(&origin_button));
             if (dispatch) dispatch(menu, atomic_load(&origin_button), 0);
         }
@@ -139,14 +245,15 @@ ABI void runtime_menu_saves_update(void *menu, uint32_t unused) {
 
 static int area_of(int row);
 
-/* The Chapters page's area pictures as PNG files in <user>/chapter-art-2 (gow3_chapter_art.cpp),
- * made from the game's common.psarc the first time; 1 when they are there. */
+/* The Chapters page's area and sub-chapter pictures, and Left Behind's, as PNG files in
+ * <user>/chapter-art-4 (gow3_chapter_art.cpp), made from the game's common.psarc the first time; 1
+ * when they are there. */
 static int chapter_art(void) {
     static int ready = -1;
     if (ready >= 0) return ready;
     char dir[600], last[680];
-    snprintf(dir, sizeof(dir), "%s/chapter-art-2", runtime_file_user_dir()); /* -2: with the mask */
-    snprintf(last, sizeof(last), "%s/area-11.png", dir);
+    snprintf(dir, sizeof(dir), "%s/chapter-art-4", runtime_file_user_dir()); /* -4: Left Behind's too */
+    snprintf(last, sizeof(last), "%s/lb-5.png", dir);
     if (access(last, 0) == 0) return ready = 1;
     mkdir(dir, 0755);
     char psarc[1024];
@@ -154,7 +261,7 @@ static int chapter_art(void) {
         puts("Menu: no common.psarc for the Chapters pictures");
         return ready = 0;
     }
-    ready = gow3gpu_chapter_art(psarc, dir) == 12;
+    ready = gow3gpu_chapter_art(psarc, dir) == 12 + SUBCHAPTER_COUNT + LB_AREAS;
     return ready;
 }
 
@@ -184,7 +291,13 @@ int runtime_menu_saves_open(int type, int count, int has_new, const char *const 
         const char *dash = strstr(labels[i], " - ");
         snprintf(names[i], LABEL_SIZE, "%.*s", dash ? (int)(dash - labels[i]) : (int)strlen(labels[i]), labels[i]);
         snprintf(dates[i], LABEL_SIZE, "%s", dash ? dash + 3 : "");
-        snprintf(chapters[i], LABEL_SIZE, "%s", row_chapters && row_chapters[i] ? row_chapters[i] : "");
+        /* The detail: its first line the chapter, the others shown under the place. */
+        const char *detail = row_chapters && row_chapters[i] ? row_chapters[i] : "";
+        const char *rest = strchr(detail, '\n');
+        snprintf(chapters[i], LABEL_SIZE, "%.*s", rest ? (int)(rest - detail) : (int)strlen(detail), detail);
+        snprintf(details[i], sizeof(details[i]), "%s", rest ? rest + 1 : "");
+        for (size_t n = strlen(details[i]); n && (details[i][n - 1] == '\n' || details[i][n - 1] == '\r'); --n)
+            details[i][n - 1] = 0;
         areas[i] = AREA_UNKNOWN;
         atomic_store(&no_game_picture[i], 0);
     }
@@ -194,44 +307,76 @@ int runtime_menu_saves_open(int type, int count, int has_new, const char *const 
     selected = 0;
     atomic_store(&pressed, -1);
     atomic_store(&chosen, -1);
-    /* Saves whose area is known show that area's picture (the Chapters art, read from the game's
-     * files once); the others their own. */
+    /* Saves whose sub-chapter is known show its picture, those with only an area known that
+     * area's (the Chapters art, read from the game's files once); the others their own. */
     const char *shown[MAX_ROWS];
     static char art[MAX_ROWS][600];
     const int have_art = chapter_art();
     for (int i = 0; i < count; ++i) {
         shown[i] = pictures ? pictures[i] : NULL;
         const int area = area_of(i);
-        if (have_art && area >= 0) {
-            snprintf(art[i], sizeof(art[i]), "%s/chapter-art-2/area-%d.png", runtime_file_user_dir(), area);
+        if (have_art && subchapter_index[i] >= 0) {
+            snprintf(art[i], sizeof(art[i]), "%s/chapter-art-4/sub-%d.png", runtime_file_user_dir(), subchapter_index[i]);
+            shown[i] = art[i];
+        } else if (have_art && area >= LB_AREA_FIRST) {
+            snprintf(art[i], sizeof(art[i]), "%s/chapter-art-4/lb-%d.png", runtime_file_user_dir(), area - LB_AREA_FIRST);
+            shown[i] = art[i];
+        } else if (have_art && area >= 0) {
+            snprintf(art[i], sizeof(art[i]), "%s/chapter-art-4/area-%d.png", runtime_file_user_dir(), area);
             shown[i] = art[i];
         }
     }
     gow3gpu_preview_begin(shown, count);
     atomic_store(&origin_button, atomic_load(&last_button));
+    atomic_store(&no_save, type == 1 && atomic_load(&origin_button) == BUTTON_NEW_GAME_DIFFICULTY);
     atomic_store(&state, ASKED);
     return 1;
 }
 
 void runtime_menu_saves_note_button(uint32_t hash) {
-    if (hash != GOW3_MENU_SAVES_LIST) atomic_store(&last_button, hash);
+    if (hash != GOW3_MENU_SAVES_LIST && hash != GOW3_MENU_SAVES_OVERWRITE_YES && hash != GOW3_MENU_CONFIRM_NO)
+        atomic_store(&last_button, hash);
+}
+
+void runtime_menu_saves_set_confirm(void *open) {
+    confirm_open = (ConfirmOpen)open;
 }
 
 int runtime_menu_saves_take_choice(void) {
     return atomic_exchange(&chosen, -1);
 }
 
+int runtime_menu_saves_no_save_offered(void) {
+    return atomic_load(&no_save) && atomic_load(&state) == OPEN;
+}
+
 /* Runs inside the dispatcher, in the menu's update: the shown row is chosen and the page closes. */
 int runtime_menu_saves_button(void *menu, uint32_t hash) {
+    if (hash == GOW3_MENU_SAVES_OVERWRITE_YES) {
+        /* Yes on the overwrite question: the update closes that page, then chooses the row. */
+        if (atomic_load(&state) == ASKING) {
+            confirm_closing = 0;
+            atomic_store(&state, CONFIRMED);
+        }
+        return 1;
+    }
     if (hash != GOW3_MENU_SAVES_LIST) return 0;
     if (atomic_load(&state) != OPEN) return 1;
     const int count = atomic_load(&row_count);
     const int row = selected < 0 ? 0 : selected >= count ? count - 1 : selected;
-    atomic_store(&pressed, row);
-    settle = 0;
-    atomic_store(&state, SETTLING);
-    gow3gpu_preview_show(-1);
-    if (page_back && menu) page_back(menu, 0);
+    /* Saving over a save (not the new save row): the game's Yes/No page asks first. */
+    if (atomic_load(&list_type) == 1 && row >= atomic_load(&new_first) && confirm_open && menu) {
+        asked_row = row;
+        asked_seen = 0;
+        asked_frames = 0;
+        atomic_store(&state, ASKING);
+        gow3gpu_preview_show(-1);
+        confirm_open(menu, GOW3_MENU_SAVES_OVERWRITE_TEXT, GOW3_MENU_TEXT_YES, GOW3_MENU_SAVES_OVERWRITE_YES,
+                     GOW3_MENU_TEXT_NO, GOW3_MENU_CONFIRM_NO, 0);
+        printf("Menu: save list row %d, overwrite? (the game's Yes/No page)\n", row);
+        return 1;
+    }
+    choose(menu, row);
     return 1;
 }
 
@@ -247,7 +392,7 @@ static atomic_int vtable_ready;
 enum { MAX_LIST_SITES = 8 };
 static uintptr_t list_sites[MAX_LIST_SITES];
 static int list_site_count;
-static char panel_text[LABEL_SIZE * 4];
+static char panel_text[LABEL_SIZE * 8];
 static void place_of(int row, char *out, size_t size);
 
 static int is_list_site(uintptr_t site, int index) {
@@ -262,15 +407,24 @@ static int is_list_site(uintptr_t site, int index) {
 
 static ABI __attribute__((noinline)) const char *row_label(void *self, int index, int part) {
     (void)self;
-    if (index < 0 || index >= atomic_load(&row_count)) return "";
+    if (index < 0) return "";
+    if (index >= atomic_load(&row_count)) {
+        /* The extra row of a one-row list (row_max): its caller is the list's. */
+        is_list_site((uintptr_t)__builtin_return_address(0), index);
+        return "";
+    }
     if (index == 0 && atomic_load(&new_first)) return part == 0 ? runtime_menu_pc_new_save_text() : "";
     if (part != 0) return "";
     if (is_list_site((uintptr_t)__builtin_return_address(0), index) || !dates[index][0]) return names[index];
-    /* Name, where the save is (area - sub-chapter), date. */
+    /* Name, where the save is (area - sub-chapter), the detail's other lines (completion and play
+     * time, collectibles), date. */
     char place[LABEL_SIZE * 2];
     place_of(index, place, sizeof(place));
-    if (place[0]) snprintf(panel_text, sizeof(panel_text), "%s\n%s\n%s", names[index], place, dates[index]);
-    else snprintf(panel_text, sizeof(panel_text), "%s\n%s", names[index], dates[index]);
+    size_t at = (size_t)snprintf(panel_text, sizeof(panel_text), "%s", names[index]);
+    if (place[0] && at < sizeof(panel_text)) at += (size_t)snprintf(panel_text + at, sizeof(panel_text) - at, "\n%s", place);
+    if (details[index][0] && at < sizeof(panel_text))
+        at += (size_t)snprintf(panel_text + at, sizeof(panel_text) - at, "\n%s", details[index]);
+    if (at < sizeof(panel_text)) snprintf(panel_text + at, sizeof(panel_text) - at, "\n%s", dates[index]);
     return panel_text;
 }
 
@@ -842,7 +996,176 @@ static const struct { const char *name; int area; uint32_t text; } subchapters[]
     {"Kapanış", 11, 0x9331825bu},
     {"Épilogue", 11, 0x9331825bu},
     {"Epilogo", 11, 0x9331825bu},
+    /* Left Behind's chapters (dc1/dlc1-tasks.bin's table 0x69f74b66): no sub-chapters, each its own
+     * area of that table, LB_AREA_FIRST + its row. */
+    {"Back in a Flash", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Mallrats", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"So Close", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Fun and Games", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"The Enemy of My Enemy", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Escape from Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Je vais faire super vite", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Shopping nocturne", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Si près", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Plaisir et jeux", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"L'ennemi de mon ennemi", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Fuir Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Vado e torno", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Quelle del centro commerciale", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Per un soffio", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Giochi e passatempi", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Il nemico del mio nemico", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Fuga dai Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Gleich zurück", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Einkaufszentrum-Kids", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"So nah", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Spaß und Spiele", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Der Feind meines Feindes", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Flucht aus den Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"En nada", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Niños de centro comercial", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Por poco", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Diversión y juegos", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"El enemigo de mi enemigo", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Escapa de Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Tilbage som et lyn", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Centerhængere", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Så tæt på", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Sjov og ballade", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Min fjendes fjende", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Undslip Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Volto Num Instante", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Ratos de Centro Comercial", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Tão Perto", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Jogos e Diversão", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"O Inimigo do Meu Inimigo", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Foge de Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Zo weer terug", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Shoppers", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Zo dichtbij", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Spelletjes", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"De vijand van mijn vijand", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Ontsnap uit Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"すぐ戻るから", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"モール荒し", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"近くて遠い場所", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"お遊戯の時間", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"敵の敵", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"リバティガーデンからの脱出", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"후딱 갔다 올게요", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"쇼핑중독자", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"얼마 안 남았어", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"장난과 놀이", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"내 적들의 적", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"리버티 가든 탈출", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Paluu hetkessä", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Ostarin jengi", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Niin lähellä", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Leikkiä ja pelejä", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Viholliseni vihollinen", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Pako Liberty Gardensista", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Straks tilbake", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Sentervankere", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Så nære", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Bare moro", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Min fiendes fiende", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Kom deg unna Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Tillbaka på ett kick", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Köpcenterhängare", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Så nära", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Lek och skoj", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Fly från Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"馬上回來", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"商場老鼠", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"差一點點", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"笑話和遊戲", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"我敵人的敵人", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"逃離自由花園", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"\"Скоро вернусь\"", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Приключения в торговом центре", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Так близко", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Шутки и проказы", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Враг моего врага", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Побег из \"Либерти Гарденс\"", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Zaraz wracam", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Szczury z centrum handlowego", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Tak blisko", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Gry i zabawy", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Wróg mojego wroga", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Ucieczka z Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"De regreso en un abrir y cerrar de ojos", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Ratas del centro comercial", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Tan cerca", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"De volta num segundo", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Ratos no shopping", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Por pouco", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Diversão e jogos", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"O inimigo do meu inimigo", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Fuga do Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Επιστρέφω αμέσως", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Παιδιά σε Εμπορικό Κέντρο", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Παρά τρίχα", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Παιχνίδια και διασκέδαση", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Ο εχθρός του εχθρού μου", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Απόδραση από το Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Za chvilku zpátky", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Flákači", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"O fous", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Hry a zábava", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Nepřítel mého nepřítele", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Unikněte z Liberty Gardens", LB_AREA_FIRST + 5, 0xc385cce2u},
+    {"Hemen Dönerim", LB_AREA_FIRST + 0, 0x21f81deau},
+    {"Aylak Fareler", LB_AREA_FIRST + 1, 0x2cbb3b33u},
+    {"Kıl Payı", LB_AREA_FIRST + 2, 0x287a2684u},
+    {"Eğlence", LB_AREA_FIRST + 3, 0xf44ab298u},
+    {"Düşmanımın Düşmanı", LB_AREA_FIRST + 4, 0x363d7681u},
+    {"Özgürlük Bahçeleri'nden Kaç", LB_AREA_FIRST + 5, 0xc385cce2u},
+    /* Not sub-chapters: a save after the credits says COMPLETE (Jackson's picture, the last area),
+     * the first one of a new game New Game Data (the Prologue's). */
+    {"COMPLETE", 11, 0x4a0d5edcu},
+    {"New Game Data", 0, 0xe9610985u},
+    {"TERMINÉ", 11, 0x4a0d5edcu},
+    {"Nouvelles données de jeu", 0, 0xe9610985u},
+    {"COMPLETATO", 11, 0x4a0d5edcu},
+    {"Nuovi dati di gioco", 0, 0xe9610985u},
+    {"ABGESCHLOSSEN", 11, 0x4a0d5edcu},
+    {"Neue Spieldaten", 0, 0xe9610985u},
+    {"COMPLETADO", 11, 0x4a0d5edcu},
+    {"Nuevos datos de partida", 0, 0xe9610985u},
+    {"GENNEMFØRT", 11, 0x4a0d5edcu},
+    {"Nye spildata", 0, 0xe9610985u},
+    {"CONCLUÍDO", 11, 0x4a0d5edcu},
+    {"Novos dados de jogo", 0, 0xe9610985u},
+    {"VOLTOOID", 11, 0x4a0d5edcu},
+    {"Nieuwe speldata", 0, 0xe9610985u},
+    {"完了", 11, 0x4a0d5edcu},
+    {"はじめから", 0, 0xe9610985u},
+    {"완료", 11, 0x4a0d5edcu},
+    {"새 게임 데이터", 0, 0xe9610985u},
+    {"VALMIS", 11, 0x4a0d5edcu},
+    {"Uusia pelitietoja", 0, 0xe9610985u},
+    {"FULLFØRT", 11, 0x4a0d5edcu},
+    {"Nye spilldata", 0, 0xe9610985u},
+    {"KLAR", 11, 0x4a0d5edcu},
+    {"Nya speldata", 0, 0xe9610985u},
+    {"完成", 11, 0x4a0d5edcu},
+    {"新的遊戲資料", 0, 0xe9610985u},
+    {"ГОТОВО", 11, 0x4a0d5edcu},
+    {"Новые игровые данные", 0, 0xe9610985u},
+    {"ZAKOŃCZONO", 11, 0x4a0d5edcu},
+    {"Nowe dane gry", 0, 0xe9610985u},
+    {"COMPLETO", 11, 0x4a0d5edcu},
+    {"Datos de juego nuevo", 0, 0xe9610985u},
+    {"ΟΛΟΚΛΗΡΩΘΗΚΕ", 11, 0x4a0d5edcu},
+    {"Δεδομένα νέου παιχνιδιού", 0, 0xe9610985u},
+    {"DOKONČENO", 11, 0x4a0d5edcu},
+    {"Nová herní data", 0, 0xe9610985u},
+    {"TAMAMLANDI", 11, 0x4a0d5edcu},
+    {"Yeni Oyun Verisi", 0, 0xe9610985u},
 };
+/* Their place line is that text alone, without an area. */
+#define TEXT_COMPLETE 0x4a0d5edcu
+#define TEXT_NEW_GAME_DATA 0xe9610985u
 
 static int area_of(int row) {
     if (areas[row] != AREA_UNKNOWN) return areas[row];
@@ -854,6 +1177,11 @@ static int area_of(int row) {
             subchapter_text[row] = subchapters[i].text;
             break;
         }
+    /* Beyond the Wall has a second text id (0x6b7c145c, "Beyond the Wall"): the same sub-chapter. */
+    const uint32_t text = subchapter_text[row] == 0x6b7c145cu ? 0xeb593133u : subchapter_text[row];
+    subchapter_index[row] = -1;
+    for (int g = 0; text && g < SUBCHAPTER_COUNT; ++g)
+        if (subchapter_order[g] == text) subchapter_index[row] = g;
     areas[row] = area;
     return area;
 }
@@ -871,10 +1199,12 @@ static void place_of(int row, char *out, size_t size) {
         snprintf(out, size, "%s", chapters[row]);
         return;
     }
-    const char *area_name = runtime_menu_pc_game_text(area_texts[area]);
+    const char *area_name = area < LB_AREA_FIRST ? runtime_menu_pc_game_text(area_texts[area]) : NULL;
     const char *sub_name = subchapter_text[row] ? runtime_menu_pc_game_text(subchapter_text[row]) : NULL;
     if (!sub_name || !sub_name[0]) sub_name = chapters[row];
-    if (area_name && area_name[0] && strcmp(area_name, sub_name)) snprintf(out, size, "%s - %s", area_name, sub_name);
+    const int alone = subchapter_text[row] == TEXT_COMPLETE || subchapter_text[row] == TEXT_NEW_GAME_DATA ||
+                      area >= LB_AREA_FIRST;
+    if (!alone && area_name && area_name[0] && strcmp(area_name, sub_name)) snprintf(out, size, "%s - %s", area_name, sub_name);
     else snprintf(out, size, "%s", sub_name);
 }
 
@@ -895,9 +1225,21 @@ static ABI void *row_image(void *out, void *self, int index, uint32_t kind) {
     const ImageSlot image = (ImageSlot)(uintptr_t)gow3_menu_u64(
         (const unsigned char *)(uintptr_t)gow3_menu_u64(areas_list) + 8 * IMAGE_SLOT);
     const int area = index >= 0 && index < atomic_load(&row_count) ? area_of(index) : -1;
-    void *result = image(out, areas_list, area >= 0 ? area : 0, area >= 0 ? kind : 0);
+    const int row = area >= LB_AREA_FIRST ? area - LB_AREA_FIRST : area;
+    void *result = image(out, areas_list, row >= 0 ? row : 0, row >= 0 ? kind : 0);
     /* The picture kind answered with no picture (first word 0, else the art's frame). */
-    if (area >= 0 && kind == PICTURE_KIND) atomic_store(&no_game_picture[index], gow3_menu_u32(out) == 0);
+    if (area >= 0 && kind == PICTURE_KIND) {
+        const uint32_t frame = gow3_menu_u32(out);
+        atomic_store(&no_game_picture[index], frame == 0);
+        /* The sub-chapter's own picture: the game's image ids follow the art's cells, column by
+         * column (areas 0x57 + area: the third column; the cover art 0x37, then sub-chapter g at
+         * 0x38 + g, as the sub-chapter list provider answers 0x38 + its area's first + row). */
+        const int sub = subchapter_index[index];
+        if (frame != 0 && sub >= 0) {
+            const uint32_t id = SUBCHAPTER_IMAGE_FIRST + (uint32_t)sub;
+            memcpy(out, &id, 4);
+        }
+    }
     return result;
 }
 static ABI int row_min(void *self) {
@@ -907,6 +1249,11 @@ static ABI int row_min(void *self) {
 static ABI int row_max(void *self) {
     (void)self;
     const int count = atomic_load(&row_count);
+    /* One row (Left Behind's single save): the list asks only for the shown row, like the panel,
+     * so its caller is never told apart and it shows the panel's lines (the middle one, cut).
+     * Until a list caller is known, a second, empty row makes it ask for another row (row_label);
+     * it goes once the caller is known (the next frame). */
+    if (count == 1 && !list_site_count) return 1;
     return count > 0 ? count - 1 : 0;
 }
 

@@ -71,6 +71,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
         return;
     }
+    if (key == "push_steer_classic") {
+        v.push_steer_classic = i != 0;
+        return;
+    }
     if (key == "mouse" || key == "mouse_invert" || key == "mouse_invert_x") {
         (key == "mouse" ? v.mouse : key == "mouse_invert" ? v.mouse_invert : v.mouse_invert_x) = i != 0;
         return;
@@ -82,6 +86,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     }
     if (key == "mouse_vertical") {
         v.mouse_vertical = f > 0.0f ? Clamp(f, 0.1f, 10.0f) : 1.0f;
+        return;
+    }
+    if (key == "mouse_scope_on") {
+        v.mouse_scope_on = i != 0;
         return;
     }
     if (key == "mouse_scope_sens") {
@@ -172,6 +180,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rcas = i != 0;
     } else if (key == "rcas_strength") {
         v.rcas_strength = Gow3Graphics::ParseRcasStrength(value.empty() ? -1 : i);
+    } else if (key == "anisotropic_filter") {
+        // 0 (the game's own), 2, 4, 8 or 16; other values round down to one of these.
+        v.anisotropic_filter = i >= 16 ? 16 : i >= 8 ? 8 : i >= 4 ? 4 : i >= 2 ? 2 : 0;
     } else if (key == "frames_queued") {
         v.frames_queued = Gow3Graphics::ParseFramesQueued(value.empty() ? -1 : i);
     } else if (key == "render_resolution") {
@@ -293,11 +304,14 @@ void Load() {
         {"GOW3_ASYNC_SHADERS", "async_shaders"},      {"GOW3_DEFERRED_READBACK", "deferred_readback"},
         {"GOW3_STALE_READBACK", "stale_readback"},     {"GOW3_FSR1", "fsr1"},
         {"GOW3_RCAS", "rcas"},                        {"GOW3_FRAMES_AHEAD", "frames_queued"},
+        {"GOW3_ANISOTROPIC_FILTER", "anisotropic_filter"},
         {"GOW3_PAD_MAP", "pad_map"},                  {"GOW3_KEY_MAP", "key_map"},
         {"GOW3_MOUSE_MAP", "mouse_map"},              {"GOW3_MOUSE", "mouse"},
         {"GOW3_MOUSE_SENS", "mouse_sens"},            {"GOW3_MOUSE_INVERT", "mouse_invert"},
         {"GOW3_MOUSE_AIM_SENS", "mouse_aim_sens"},    {"GOW3_MOUSE_VERTICAL", "mouse_vertical"},
         {"GOW3_MOUSE_INVERT_X", "mouse_invert_x"},     {"GOW3_MOUSE_SCOPE_SENS", "mouse_scope_sens"},
+        {"GOW3_MOUSE_SCOPE_ON", "mouse_scope_on"},
+        {"GOW3_PUSH_STEER_CLASSIC", "push_steer_classic"},
         {"GOW3_PROMPTS", "prompts"},                  {"GOW3_STICK_SPEED", "stick_speed"},
         {"GOW3_WALK_TOGGLE", "walk_toggle"},          {"GOW3_WALK_SPEED", "walk_speed"},
         {"GOW3_VIBRATION", "vibration"},
@@ -352,6 +366,20 @@ void ConfigureDlssSupport(bool available, const char* problem) {
     if (v.upscaler == UpscalerDlss && !available) {
         std::printf("Upscaler: DLSS unavailable (%s); falling back to FSR 3.1\n",
                     kept.empty() ? "gow3_dlss.dll or nvngx_dlss.dll missing" : kept.c_str());
+        v.upscaler = UpscalerFsr3;
+    }
+}
+
+void ConfigureXessSupport(bool available, bool ready, const char* problem) {
+    auto& v = Get();
+    v.xess_supported = available;
+    v.xess_ready = available && ready;
+    static std::string kept;
+    kept = problem ? problem : "";
+    v.xess_problem = v.xess_ready || kept.empty() ? nullptr : kept.c_str();
+    if (v.upscaler == UpscalerXess && !v.xess_ready) {
+        std::printf("Upscaler: XeSS unavailable (%s); falling back to FSR 3.1\n",
+                    kept.empty() ? "libxess.dll missing" : kept.c_str());
         v.upscaler = UpscalerFsr3;
     }
 }
@@ -443,12 +471,13 @@ KeyValues Current() {
                  v.overlay_opacity.load(), v.overlay_layout.load(), v.menu_tab.load());
     Append(text,
                  "display_mode=%s\nvsync=%d\nfps_limit=%d\nasync_shaders=%d\n"
-                 "fsr1=%d\nrcas=%d\nrcas_strength=%d\nframes_queued=%d\n"
+                 "fsr1=%d\nrcas=%d\nrcas_strength=%d\nframes_queued=%d\nanisotropic_filter=%d\n"
                  "deferred_readback=%d\nstale_readback=%d\n"
                  "restart_unconfirmed=%d\n",
                  Gow3Graphics::DisplayModeKeys[std::clamp(v.display_mode.load(), 0, 2)].data(),
                  int(v.vsync.load()), v.fps_limit.load(), int(v.async_shaders.load()),
                  int(v.fsr1.load()), int(v.rcas.load()), v.rcas_strength.load(), v.frames_queued.load(),
+                 v.anisotropic_filter.load(),
                  int(v.deferred_readback.load()), int(v.stale_readback.load()),
                  int(v.restart_unconfirmed.load()));
     // Read by run.sh at start.
@@ -461,8 +490,10 @@ KeyValues Current() {
     Append(text, "mouse=%d\nmouse_sens=%.2f\nmouse_invert=%d\nprompts=%s\nstick_speed=%.2f\n",
            int(v.mouse.load()), v.mouse_sens.load(), int(v.mouse_invert.load()), PromptsName(v.prompts),
            v.stick_speed.load());
-    Append(text, "mouse_aim_sens=%.2f\nmouse_vertical=%.2f\nmouse_invert_x=%d\nmouse_scope_sens=%.2f\n",
-           v.mouse_aim_sens.load(), v.mouse_vertical.load(), int(v.mouse_invert_x.load()), v.mouse_scope_sens.load());
+    Append(text, "mouse_aim_sens=%.2f\nmouse_vertical=%.2f\nmouse_invert_x=%d\nmouse_scope_sens=%.2f\nmouse_scope_on=%d\n",
+           v.mouse_aim_sens.load(), v.mouse_vertical.load(), int(v.mouse_invert_x.load()), v.mouse_scope_sens.load(),
+           int(v.mouse_scope_on.load()));
+    Append(text, "push_steer_classic=%d\n", int(v.push_steer_classic.load()));
     Append(text, "walk_toggle=%d\nwalk_speed=%.2f\nvibration=%d\n", int(v.walk_toggle.load()), v.walk_speed.load(),
            int(v.vibration.load()));
     {
@@ -523,7 +554,8 @@ const char* PresetName(int preset) {
 }
 
 const char* UpscalerName(int upscaler) {
-    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss"};
+    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss",
+                                                         "xess"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
 }
 
@@ -562,12 +594,20 @@ extern "C" float gow3gpu_controls_mouse_aim_sens(void) {
     return Gow3Settings::Get().mouse_aim_sens;
 }
 
+extern "C" int gow3gpu_controls_mouse_scope_on(void) {
+    return Gow3Settings::Get().mouse_scope_on ? 1 : 0;
+}
+
 extern "C" float gow3gpu_controls_mouse_scope_sens(void) {
     return Gow3Settings::Get().mouse_scope_sens;
 }
 
 extern "C" float gow3gpu_controls_mouse_vertical(void) {
     return Gow3Settings::Get().mouse_vertical;
+}
+
+extern "C" int gow3gpu_controls_push_steer_classic(void) {
+    return Gow3Settings::Get().push_steer_classic ? 1 : 0;
 }
 
 extern "C" int gow3gpu_controls_mouse_invert_x(void) {
@@ -602,6 +642,7 @@ int Percent(float value) {
 }
 /// The anti-aliasing choices the overlay menu offers (Image tab), in its order; only Off when
 /// temporal anti-aliasing is not available in this game.
+constexpr int MaxAntiAliasingChoices = 6;
 int AntiAliasingChoices(int* out) {
     const auto& s = Gow3Settings::Get();
     int count = 0;
@@ -611,11 +652,12 @@ int AntiAliasingChoices(int* out) {
     out[count++] = Gow3Settings::UpscalerFsr3;
     if (s.fsr4_supported) out[count++] = Gow3Settings::UpscalerFsr4;
     if (s.dlss_supported) out[count++] = Gow3Settings::UpscalerDlss;
+    if (s.xess_supported) out[count++] = Gow3Settings::UpscalerXess;
     return count;
 }
 int AntiAliasingIndex() {
     const int upscaler = Gow3Settings::Get().upscaler;
-    int choices[5];
+    int choices[MaxAntiAliasingChoices];
     const int count = AntiAliasingChoices(choices);
     for (int i = 0; i < count; ++i) {
         if (choices[i] == upscaler || (Gow3Settings::IsFsr4(upscaler) && Gow3Settings::IsFsr4(choices[i]))) return i;
@@ -636,10 +678,15 @@ extern "C" int gow3gpu_pc_setting(int setting) {
     case GOW3_PC_PERF_OVERLAY: return s.show_fps ? 1 : 0;
     case GOW3_PC_MOUSE_SENS: return Percent(s.mouse_sens);
     case GOW3_PC_MOUSE_AIM_SENS: return Percent(s.mouse_aim_sens);
+    case GOW3_PC_MOUSE_SCOPE_ON: return s.mouse_scope_on ? 1 : 0;
     case GOW3_PC_MOUSE_SCOPE_SENS: return Percent(s.mouse_scope_sens);
     case GOW3_PC_MOUSE_VERTICAL: return Percent(s.mouse_vertical);
     case GOW3_PC_MOUSE_INVERT: return s.mouse_invert ? 1 : 0;
     case GOW3_PC_VIBRATION: return s.vibration ? 1 : 0;
+    case GOW3_PC_ANISOTROPIC_FILTER: {
+        const int level = s.anisotropic_filter;
+        return level >= 16 ? 4 : level >= 8 ? 3 : level >= 4 ? 2 : level >= 2 ? 1 : 0;
+    }
     default: return 0;
     }
 }
@@ -649,9 +696,10 @@ extern "C" int gow3gpu_pc_setting_count(int setting) {
     case GOW3_PC_DISPLAY_MODE: return Gow3Graphics::DisplayModeCount;
     case GOW3_PC_FPS_LIMIT: return int(Gow3Graphics::FpsLimits.size());
     case GOW3_PC_ANTI_ALIASING: {
-        int choices[5];
+        int choices[MaxAntiAliasingChoices];
         return AntiAliasingChoices(choices);
     }
+    case GOW3_PC_ANISOTROPIC_FILTER: return 5; // Off, 2x, 4x, 8x, 16x
     default: return 2;
     }
 }
@@ -663,8 +711,12 @@ extern "C" const char* gow3gpu_pc_setting_choice(int setting, int index) {
         static_assert(std::size(names) == G::FpsLimits.size());
         return index >= 0 && index < int(std::size(names)) ? names[index] : nullptr;
     }
+    if (setting == GOW3_PC_ANISOTROPIC_FILTER) {
+        static const char* const names[] = {"Off", "2x", "4x", "8x", "16x"};
+        return index >= 0 && index < int(std::size(names)) ? names[index] : nullptr;
+    }
     if (setting == GOW3_PC_ANTI_ALIASING) {
-        int choices[5];
+        int choices[MaxAntiAliasingChoices];
         const int count = AntiAliasingChoices(choices);
         if (index < 0 || index >= count) return nullptr;
         switch (choices[index]) {
@@ -672,6 +724,7 @@ extern "C" const char* gow3gpu_pc_setting_choice(int setting, int index) {
         case Gow3Settings::UpscalerFsr3: return "FSR 3.1";
         case Gow3Settings::UpscalerFsr4: return "FSR 4";
         case Gow3Settings::UpscalerDlss: return "DLAA";
+        case Gow3Settings::UpscalerXess: return "XeSS";
         default: return "Off";
         }
     }
@@ -687,7 +740,7 @@ extern "C" void gow3gpu_pc_setting_set(int setting, int value) {
     case GOW3_PC_VSYNC: s.vsync = value != 0; break;
     case GOW3_PC_FPS_LIMIT: s.fps_limit = G::FpsLimits[std::clamp(value, 0, int(G::FpsLimits.size()) - 1)]; break;
     case GOW3_PC_ANTI_ALIASING: {
-        int choices[5];
+        int choices[MaxAntiAliasingChoices];
         const int count = AntiAliasingChoices(choices);
         const int upscaler = choices[std::clamp(value, 0, count - 1)];
         // FSR 4.1.1 stays as it is when FSR 4 is chosen (the overlay shows both as FSR 4).
@@ -698,10 +751,12 @@ extern "C" void gow3gpu_pc_setting_set(int setting, int value) {
     case GOW3_PC_PERF_OVERLAY: s.show_fps = value != 0; break;
     case GOW3_PC_MOUSE_SENS: s.mouse_sens = std::clamp(value, 10, 500) / 100.0f; controls = true; break;
     case GOW3_PC_MOUSE_AIM_SENS: s.mouse_aim_sens = std::clamp(value, 10, 500) / 100.0f; controls = true; break;
+    case GOW3_PC_MOUSE_SCOPE_ON: s.mouse_scope_on = value != 0; controls = true; break;
     case GOW3_PC_MOUSE_SCOPE_SENS: s.mouse_scope_sens = std::clamp(value, 10, 200) / 100.0f; controls = true; break;
     case GOW3_PC_MOUSE_VERTICAL: s.mouse_vertical = std::clamp(value, 25, 300) / 100.0f; controls = true; break;
     case GOW3_PC_MOUSE_INVERT: s.mouse_invert = value != 0; controls = true; break;
     case GOW3_PC_VIBRATION: s.vibration = value != 0; controls = true; break;
+    case GOW3_PC_ANISOTROPIC_FILTER: s.anisotropic_filter = std::clamp(value, 0, 4) ? 1 << std::clamp(value, 1, 4) : 0; break;
     default: return;
     }
     if (controls) Gow3Settings::ControlsChanged();

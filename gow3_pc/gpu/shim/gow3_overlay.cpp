@@ -172,8 +172,19 @@ std::vector<ImTextureData*> choice_textures, choice_retired;
 // shows its picture. Guarded by imgui_mutex but preview_index (any thread).
 std::vector<Gow3Png::Image> preview_pictures;
 std::vector<ImTextureData*> preview_textures;
-bool preview_pending = false;
+std::atomic<bool> preview_pending{false}; // also read by Visible: the next frame makes them
 std::atomic<int> preview_index{-1};
+/// When ShowPreview last asked (steady_clock ticks): the menu's update asks every frame while the
+/// list is shown; the picture goes once it stops (Start closes the pause menu at once, and the
+/// update that would hide it no longer runs).
+std::atomic<int64_t> preview_asked{0};
+bool PreviewShown() {
+    if (preview_index < 0) {
+        return false;
+    }
+    const auto age = std::chrono::steady_clock::now().time_since_epoch().count() - preview_asked.load();
+    return age < std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(250)).count();
+}
 
 // Trophy popups (ShowTrophy) and the Trophies tab's pictures, guarded by imgui_mutex. A picture
 // becomes a texture before the next frame (UpdateTrophyTextures); retired ones are freed there.
@@ -364,6 +375,7 @@ const char* UpscalerLabel(int upscaler) {
     case Gow3Settings::UpscalerFsr411: return "FSR 4.1.1";
     case Gow3Settings::UpscalerTaa: return "TAA";
     case Gow3Settings::UpscalerDlss: return "DLSS";
+    case Gow3Settings::UpscalerXess: return "XeSS";
     default: return "";
     }
 }
@@ -393,6 +405,11 @@ void ImageTab() {
         ChoiceRow("Display mode", s.display_mode, G::DisplayModeNames.data(), nullptr, G::DisplayModeCount,
                   "Windowed, borderless window or exclusive fullscreen.");
         CheckRow("VSync", s.vsync, "Waits for the monitor: no tearing, a little more input delay.");
+        static const char* const aniso_labels[] = {"Off (the game's own)", "2x", "4x", "8x", "16x"};
+        static const int aniso_values[] = {0, 2, 4, 8, 16};
+        ChoiceRow("Anisotropic filtering", s.anisotropic_filter, aniso_labels, aniso_values, 5,
+                  "Keeps textures sharp on surfaces seen at an angle (floors, roads, walls). 16x is the "
+                  "sharpest; costs little GPU time on most cards.");
         ImGui::EndTable();
     }
     const int iw = s.image_width, ih = s.image_height, ww = s.window_width, wh = s.window_height;
@@ -404,8 +421,8 @@ void ImageTab() {
         // resolution sets the size). Applied on the next frame.
         ImGui::SeparatorText("Anti-aliasing");
         if (BeginRows("##aa")) {
-            const char* labels[5];
-            int values[5];
+            const char* labels[6];
+            int values[6];
             int count = 0;
             labels[count] = "Off (the game's own)";
             values[count++] = Gow3Settings::UpscalerOff;
@@ -421,9 +438,13 @@ void ImageTab() {
                 labels[count] = "NVIDIA DLAA";
                 values[count++] = Gow3Settings::UpscalerDlss;
             }
+            if (s.xess_supported) {
+                labels[count] = "Intel XeSS Native AA";
+                values[count++] = Gow3Settings::UpscalerXess;
+            }
             ChoiceRow("Anti-aliasing", s.upscaler, labels, values, count,
-                      "Smooths jagged and flickering edges using earlier frames. TAA is the lightest; FSR "
-                      "and DLAA keep more detail. Costs a little GPU time.");
+                      "Smooths jagged and flickering edges using earlier frames. TAA is the lightest; FSR, "
+                      "DLAA and XeSS keep more detail. Costs a little GPU time.");
             if (!s.dlss_supported) {
                 const char* problem = s.dlss_problem.load();
                 InfoRow("NVIDIA DLAA", problem ? problem : "needs an NVIDIA RTX graphics card");
@@ -432,13 +453,18 @@ void ImageTab() {
                 InfoRow("NVIDIA DLAA", "uses NVIDIA DLSS");
                 Help("NVIDIA, RTX and DLSS are trademarks of NVIDIA Corporation.");
             }
+            // XeSS: on the next start when it was not the anti-aliasing the game started with.
+            if (const char* problem = s.xess_problem.load(); s.xess_supported && problem) {
+                InfoRow("Intel XeSS", problem);
+            }
             const int upscaler = s.upscaler;
             const bool sharpens = upscaler == Gow3Settings::UpscalerFsr3 ||
                                   Gow3Settings::IsFsr4(upscaler) ||
-                                  upscaler == Gow3Settings::UpscalerDlss;
+                                  upscaler == Gow3Settings::UpscalerDlss ||
+                                  upscaler == Gow3Settings::UpscalerXess;
             ImGui::BeginDisabled(!sharpens);
             CheckRow("Anti-aliasing sharpening", s.sharpen,
-                     "Sharpens the anti-aliased image (FSR and DLAA; TAA has none).");
+                     "Sharpens the anti-aliased image (FSR, DLAA and XeSS; TAA has none).");
             ImGui::BeginDisabled(!s.sharpen);
             Row("Anti-aliasing sharpness");
             int sharpness = int(std::lround(s.sharpness.load() * 100.0f));
@@ -836,6 +862,7 @@ void ResetControls() {
     s.mouse_invert_x = false;
     s.mouse_aim_sens = 1.0f;
     s.mouse_scope_sens = 1.0f;
+    s.mouse_scope_on = true;
     s.mouse_vertical = 1.0f;
     s.prompts = -1;
     s.stick_speed = 1.0f;
@@ -1122,9 +1149,20 @@ void ControlsTab() {
         changed |= PercentRow("Mouse aim sensitivity", s.mouse_aim_sens, 10, 500,
                               "While aiming (the aim button held): the mouse sensitivity times this. Below 100% "
                               "makes aiming finer.");
+        Row("Separate scope sensitivity");
+        bool scope_on = s.mouse_scope_on;
+        if (ImGui::Checkbox("##value", &scope_on)) {
+            s.mouse_scope_on = scope_on;
+            changed = true;
+        }
+        Help("On: scopes turn slower with their zoom and the scope sensitivity below applies. Off: scopes "
+             "turn like normal aiming (the aim sensitivity alone).");
+        ImGui::PopID();
+        ImGui::BeginDisabled(!s.mouse_scope_on);
         changed |= PercentRow("Mouse scope sensitivity", s.mouse_scope_sens, 10, 200,
                               "With a scope (sniper rifle, scoped weapons): the aim sensitivity times this, on "
                               "top of the zoom's own slowdown. Below 100% makes scoped aiming finer.");
+        ImGui::EndDisabled();
         changed |= PercentRow("Mouse up/down speed", s.mouse_vertical, 25, 300,
                               "Looking up and down compared with left and right.");
         Row("Invert mouse up/down");
@@ -1785,12 +1823,16 @@ void UpdatePreviewTextures() {
         preview_textures.push_back(NewTexture(picture));
     }
     preview_pictures.clear();
+    // The overlay keeps drawing until the backend has destroyed the old ones (UpdateChoiceTextures
+    // frees them then), not only until the next time it is shown. An empty list (the page closed,
+    // runtime_menu_saves.c) only lets the old ones go.
+    choice_retiring = !choice_retired.empty();
 }
 
 // The shown row's picture, under the texts of the panel beside the list (1080p: 773,320 to
 // 1442,697, the Chapters picture's size), its aspect kept.
 void DrawPreview(vk::Extent2D extent) {
-    const int shown = preview_index;
+    const int shown = PreviewShown() ? preview_index.load() : -1;
     const bool picture_box = shown >= 0 && (shown & GOW3_PREVIEW_PICTURE_BOX);
     const int index = shown < 0 ? -1 : shown & (GOW3_PREVIEW_PICTURE_BOX - 1);
     if (index < 0 || index >= int(preview_textures.size()) || !preview_textures[index]) {
@@ -2014,8 +2056,8 @@ void SetLoading(bool active, u32 done, u32 total) {
 bool Visible() {
     const auto& s = Gow3Settings::Get();
     // open_requested: the next Render opens the menu, also when nothing else is drawn.
-    return initialized && (loading || background_total || menu_open || open_requested || preview_index >= 0 ||
-                           text_entry_active || choice_active ||
+    return initialized && (loading || background_total || menu_open || open_requested || PreviewShown() ||
+                           preview_pending || text_entry_active || choice_active ||
                            choice_retiring || s.show_fps || trophy_showing);
 }
 
@@ -2035,6 +2077,7 @@ void SetPreviewPictures(std::vector<Gow3Png::Image> pictures) {
 }
 
 void ShowPreview(int index) {
+    preview_asked = std::chrono::steady_clock::now().time_since_epoch().count();
     preview_index = index;
 }
 

@@ -160,6 +160,51 @@ static void describe_address(char *out, size_t size, uintptr_t address) {
     }
     snprintf(out,size,"%p",(void *)address);
 }
+/* Host code: unwound with the executable's unwind tables (optimized host code keeps no frame
+ * pointers); stops at guest code, which has none. */
+static void print_host_stack(const CONTEXT *c, int max_depth) {
+    char where[MAX_PATH+64];
+    CONTEXT ctx=*c;
+    for (int depth=0; depth<max_depth; ++depth) {
+        DWORD64 image_base=0;
+        PRUNTIME_FUNCTION fn=RtlLookupFunctionEntry(ctx.Rip,&image_base,NULL);
+        describe_address(where,sizeof(where),(uintptr_t)ctx.Rip);
+        fprintf(stderr,"  host #%d %s\n",depth,where);
+        if (!fn) {
+            if (depth) break;
+            /* A leaf function: its return address is on top of the stack. */
+            DWORD64 ret=0; SIZE_T got=0;
+            if (!ReadProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)ctx.Rsp,&ret,sizeof(ret),&got) || got!=sizeof(ret)) break;
+            ctx.Rip=ret; ctx.Rsp+=8;
+            continue;
+        }
+        PVOID handler_data=NULL; DWORD64 establisher=0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER,image_base,ctx.Rip,fn,&ctx,&handler_data,&establisher,NULL);
+        if (!ctx.Rip) break;
+    }
+}
+/* gow3 21 Nov 2026: a C++ exception thrown in host code on a guest thread and not caught there
+ * unwinds into guest frames, which have no unwind tables: the process ended with STATUS_GCC_THROW
+ * (exit code 541541187), only "libunwind: pc not in table" in the log and no report (the frame
+ * walk fails before any unhandled-exception filter runs). Vectored handlers see the throw before
+ * the unwinding, with the thrower's stack intact: the first throws are logged with their type and
+ * host stack (an exception caught later is harmless; the log says so). */
+#define STATUS_GCC_THROW_CODE 0x20474343u
+static volatile LONG cxx_throws;
+static void report_cxx_throw(const EXCEPTION_POINTERS *info) {
+    const LONG n=InterlockedIncrement(&cxx_throws);
+    if (n>8) return;
+    const EXCEPTION_RECORD *record=info->ExceptionRecord;
+    char type[256]="?";
+    if (record->NumberParameters>=1 &&
+        !gow3gpu_describe_cxx_exception((const void *)record->ExceptionInformation[0],type,sizeof(type)))
+        snprintf(type,sizeof(type),"unknown type");
+    fprintf(stderr,"C++ exception thrown (%s) on thread %lu (fine when caught; a crash right after "
+            "this ends with exit code 541541187)%s\n",type,GetCurrentThreadId(),
+            n==8 ? "; further throws not logged" : "");
+    print_host_stack(info->ContextRecord,24);
+    fflush(stderr);
+}
 static int fatal_reported;
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
@@ -176,28 +221,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
     if (gpu_enabled) gow3gpu_dump_guest_writes(info);
-    /* Host code: unwound with the executable's unwind tables (optimized host code keeps no frame
-     * pointers); stops at guest code, which has none. */
-    {
-        CONTEXT ctx=*c;
-        for (int depth=0; depth<40; ++depth) {
-            DWORD64 image_base=0;
-            PRUNTIME_FUNCTION fn=RtlLookupFunctionEntry(ctx.Rip,&image_base,NULL);
-            describe_address(where,sizeof(where),(uintptr_t)ctx.Rip);
-            fprintf(stderr,"  host #%d %s\n",depth,where);
-            if (!fn) {
-                if (depth) break;
-                /* A leaf function: its return address is on top of the stack. */
-                DWORD64 ret=0; SIZE_T got=0;
-                if (!ReadProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)ctx.Rsp,&ret,sizeof(ret),&got) || got!=sizeof(ret)) break;
-                ctx.Rip=ret; ctx.Rsp+=8;
-                continue;
-            }
-            PVOID handler_data=NULL; DWORD64 establisher=0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER,image_base,ctx.Rip,fn,&ctx,&handler_data,&establisher,NULL);
-            if (!ctx.Rip) break;
-        }
-    }
+    print_host_stack(c,40);
     /* rbp chain (guest and host code keep frame pointers). */
     uintptr_t rbp=(uintptr_t)c->Rbp;
     for (int depth=0; depth<24 && rbp; ++depth) {
@@ -498,6 +522,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     cover_current_stack(info->ContextRecord);
+    if (code==STATUS_GCC_THROW_CODE) { report_cxx_throw(info); return EXCEPTION_CONTINUE_SEARCH; }
     if (code==EXCEPTION_SINGLE_STEP && (info->ContextRecord->Dr6&0xf)) return watch_hit(info);
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
         /* GOW3_FAULT_TRACE=1: the first 64 access violations (diagnostics), written directly so
@@ -1076,10 +1101,14 @@ static void install_stat_multipliers(Segment *segments, uint64_t count, uint64_t
            pickup ? "ready" : "unavailable");
 }
 /* QUIT in the lobby and the pause menu (src/menu_exit_hook.h): the menu data gets the button as it
- * loads, and the dispatcher tells the runtime when it is pressed. GOW3_MENU_EXIT=0 leaves it out. */
+ * loads, and the dispatcher tells the runtime when it is pressed. GOW3_MENU_EXIT=0 installs none of the menu
+ * hooks (QUIT, the PC SETTINGS page, the native save list). */
 static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) {
     const char *env = getenv("GOW3_MENU_EXIT");
-    if (env && env[0] == '0') return;
+    if (env && env[0] == '0') {
+        puts("Menu: the game's menu hooks are off (GOW3_MENU_EXIT=0): no QUIT, PC SETTINGS or native save list");
+        return;
+    }
     const uint64_t load_at = gow3_signature_find(image, size, &gow3_menu_load_site);
     const uint64_t click_at = gow3_signature_find(image, size, &gow3_menu_click_site);
     if (load_at == UINT64_MAX || click_at == UINT64_MAX || !mapped(segments, count, load_at, GOW3_MENU_LOAD_LENGTH) ||
@@ -1088,9 +1117,11 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
         return;
     }
     /* The arena: the exit button's lists and the PC settings page (src/menu_pc_hook.h: the page
-     * table is copied, ~14 KiB per menu data load). */
-    enum { CLICK_STUB = 512, TEXT_STUB = 1024, OPTION_STUB = 1536, UPDATE_STUB = 2048, ARENA_PAGES = 64 };
-    uint64_t update_at = UINT64_MAX;
+     * table is copied, ~14 KiB per menu data load), 32 slots of 32 KiB reused per load address
+     * (src/runtime_menu_exit.c). */
+    enum { CLICK_STUB = 512, TEXT_STUB = 1024, OPTION_STUB = 1536, UPDATE_STUB = 2048, COMMENTARY_STUB = 3072,
+           ARENA_PAGES = 256 };
+    uint64_t update_at = UINT64_MAX, commentary_at = UINT64_MAX;
     unsigned char *stubs = allocate_near_image(size);
     unsigned char *arena = allocate(page_size * ARENA_PAGES);
     if (!stubs || !arena) {
@@ -1131,6 +1162,15 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
                                        (uintptr_t)(image + update_at + GOW3_MENU_UPDATE_LENGTH), image + update_at);
         else
             update_at = UINT64_MAX;
+        /* The save list's footer: the Square prompt without the Triangle one (menu_pc_hook.h). */
+        commentary_at = gow3_signature_find(image, size, &gow3_menu_footer_commentary);
+        if (commentary_at != UINT64_MAX && mapped(segments, count, commentary_at, 64)) {
+            commentary_at += GOW3_MENU_COMMENTARY_SKIP;
+            gow3_menu_build_commentary_stub(stubs + COMMENTARY_STUB, (uintptr_t)runtime_menu_saves_commentary_flag(),
+                                            image + commentary_at);
+        } else {
+            commentary_at = UINT64_MAX;
+        }
     }
     protect(stubs, page_size, 5);
     runtime_menu_exit_set_arena(arena, page_size * ARENA_PAGES);
@@ -1170,6 +1210,9 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
                        install_jump(update_at, GOW3_MENU_UPDATE_LENGTH, stubs + UPDATE_STUB);
     if (update) runtime_menu_saves_set_update_hooked();
     printf("Menu: save list page %s\n", update ? "ready (opened from the menu update)" : "unavailable (menu update not found)");
+    const int commentary = update && commentary_at != UINT64_MAX &&
+                           install_jump(commentary_at, GOW3_MENU_COMMENTARY_LENGTH, stubs + COMMENTARY_STUB);
+    if (update && !commentary) puts("Menu: save list footer keeps the Triangle prompt (footer check not found)");
 }
 /* G3PATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap

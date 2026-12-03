@@ -182,6 +182,19 @@ CHEATS = {
 # spinning (pause at 0xC87D65). The flag is treated as on in the worker loop, its re-check before
 # waiting and the submit path, as in the Uncharted ports of the same engine.
 JOB_SLEEP = [(0xC87D63, "7304", "EB04"), (0xC87D96, "741B", "9090"), (0xC873E1, "742D", "9090")]
+# 21 Nov 2026 (the Uncharted port's bc1fb58, from Mevlock's dev builds): after its re-check an
+# idle worker waits on the condition variable with a 10 ms timeout (mov edx, 10 at 0xC87D9F, the
+# call at 0xC87DAB) without looking at the queue again, and a job resumed by a counter wakes
+# nobody, so part of a frame's work could wait up to 10 ms (uneven frame starts). The wait is
+# TLOU_JOB_SLEEP_MS (default 1; 10: the game's).
+def job_sleep_wait_patch():
+    try:
+        ms = int(os.environ.get("TLOU_JOB_SLEEP_MS", "1"))
+    except ValueError:
+        ms = 1
+    if not 1 <= ms <= 127 or ms == 10:
+        return []
+    return [(0xC87D9F, "BA0A000000", "BA" + ms.to_bytes(4, "little").hex().upper())]
 # Every language in the game's menus (issue #156; TLOU_ALL_LANGUAGES=0 keeps the Americas set). The
 # executable holds one product config per regional release (product-config.cpp, registered at
 # 0x41340) and picks it by USER_DEFINED_PARAM_1 of param.sfo (552 here). Its language mask (+0x1b0)
@@ -325,7 +338,7 @@ def parse_size(text):
 #     scene's jitter (GOW3_JITTER_PS), or its shadows would crawl with every jitter step.
 # TLOU_UPSCALER_HOOKS=0 leaves all of it out (the upscaler options then do nothing).
 UPSCALER_SCALES = (1.0, 1.5, 1.7, 2.0, 3.0)     # Native AA, Quality, Balanced, Performance, Ultra
-UPSCALERS = ("fsr3", "fsr4", "fsr411", "taa", "dlss")
+UPSCALERS = ("fsr3", "fsr4", "fsr411", "taa", "dlss", "xess")
 
 
 def upscaled_render_size(output, preset):
@@ -738,7 +751,7 @@ def main():
     if preorder_skins:
         patches["preorder-skin-refresh"] = preorder_skin_refresh_patch()
     if os.environ.get("TLOU_JOB_SLEEP") != "0":
-        patches["job-sleep"] = JOB_SLEEP
+        patches["job-sleep"] = JOB_SLEEP + job_sleep_wait_patch()
     if os.environ.get("TLOU_PRO_SHADOWS") != "0":
         patches["pro-shadows"] = PRO_SHADOWS
     if os.environ.get("TLOU_AMBIENT_SHADOWS") != "quarter":
@@ -749,6 +762,12 @@ def main():
         if dubs:
             patches["dubs without files hidden"] = dubs
             print(f"Languages: dubs not in the game folder, left out of the dialogue menu: {', '.join(missing)}")
+    # 21 Nov 2026: a dump without sce_sys/playgo-chunk.dat stopped at the first save load (the
+    # game's PrefetchChunkSet assertion); the runtime now reports TLOU's 64 chunks without it.
+    if not any(f is not None and (Path(f) / "sce_sys/playgo-chunk.dat").is_file()
+               for f in (game, update)):
+        print("Game folder: sce_sys/playgo-chunk.dat missing (incomplete dump); the game runs "
+              "with all 64 PlayGo chunks reported installed")
     # GOW3_LANGUAGE set outside wins over the launcher's choice.
     system_language = (ini_value(Path(env["GOW3_CONFIG"]), "system_language") or "").strip()
     if system_language in SYSTEM_LANGUAGES:

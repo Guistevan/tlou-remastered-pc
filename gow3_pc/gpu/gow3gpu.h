@@ -24,6 +24,9 @@ uintptr_t gow3gpu_resolve(const char *scoped_nid);
 int gow3gpu_handle_fault(void *ucontext, void *address);
 /* GOW3_WRITE_LOG=1: prints the logged GPU-side writes to guest memory near the fault. */
 void gow3gpu_dump_guest_writes(void *ucontext);
+/* The type of a C++ exception being thrown, from the _Unwind_Exception a throw passes to
+ * RaiseException (STATUS_GCC_THROW, Windows); 0 when it can't be read. Diagnostics only. */
+int gow3gpu_describe_cxx_exception(const void *unwind_exception, char *out, uint64_t size);
 /* Keyboard text entry through the game window (IME dialog). begin returns 0 when
  * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
 int gow3gpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
@@ -89,7 +92,11 @@ float gow3gpu_controls_mouse_aim_sens(void);
 float gow3gpu_controls_mouse_vertical(void);
 /* 19 Nov 2026: with a scope, times the aim sensitivity (GitHub #168). */
 float gow3gpu_controls_mouse_scope_sens(void);
+/* 23 Nov 2026: 0: a scope turns with the aim sensitivity alone. */
+int gow3gpu_controls_mouse_scope_on(void);
 int gow3gpu_controls_mouse_invert_x(void);
+/* 22 Nov 2026 (GitHub #211): the old steering of pushed dumpsters and pallets (launcher option). */
+int gow3gpu_controls_push_steer_classic(void);
 int gow3gpu_controls_mouse_invert(void);
 float gow3gpu_controls_stick_speed(void);
 /* 11 Nov 2026: the controller's vibration (vibration=0 in the settings: the game's rumble is
@@ -101,15 +108,16 @@ int gow3gpu_settings_fade_distance(void);
 int gow3gpu_settings_sun_shadow_distance(void);
 int gow3gpu_settings_light_shadow_distance(void);
 /* The game's own Options > PC SETTINGS page (src/runtime_menu_pc.c). A setting's value: 0/1,
- * a list index (display mode, FpsLimits, the anti-aliasing choices available) or a percent.
+ * a list index (display mode, FpsLimits, the anti-aliasing choices available, anisotropic
+ * filtering Off/2x/4x/8x/16x) or a percent.
  * count: the values of a toggle or list (2 for on/off; anti-aliasing 1 when this game has none).
  * choice: a list value's name (FPS and anti-aliasing; NULL otherwise). set: applied live; save:
  * the settings file. menu_open: opens the overlay settings menu (on the next presented frame),
  * from any thread. */
 enum {
     GOW3_PC_DISPLAY_MODE, GOW3_PC_VSYNC, GOW3_PC_FPS_LIMIT, GOW3_PC_ANTI_ALIASING, GOW3_PC_SHARPENING,
-    GOW3_PC_PERF_OVERLAY, GOW3_PC_MOUSE_SENS, GOW3_PC_MOUSE_AIM_SENS, GOW3_PC_MOUSE_SCOPE_SENS, GOW3_PC_MOUSE_VERTICAL,
-    GOW3_PC_MOUSE_INVERT, GOW3_PC_VIBRATION, GOW3_PC_SETTING_COUNT
+    GOW3_PC_PERF_OVERLAY, GOW3_PC_MOUSE_SENS, GOW3_PC_MOUSE_AIM_SENS, GOW3_PC_MOUSE_SCOPE_ON, GOW3_PC_MOUSE_SCOPE_SENS, GOW3_PC_MOUSE_VERTICAL,
+    GOW3_PC_MOUSE_INVERT, GOW3_PC_VIBRATION, GOW3_PC_ANISOTROPIC_FILTER, GOW3_PC_SETTING_COUNT
 };
 int gow3gpu_pc_setting(int setting);
 int gow3gpu_pc_setting_count(int setting);
@@ -124,8 +132,9 @@ void gow3gpu_preview_show(int index);
 /* With the index: the picture goes in the box of the game's Chapters picture (the game reserved
  * it but has no art for it), else under the texts beside the list. */
 #define GOW3_PREVIEW_PICTURE_BOX 0x10000
-/* The Last of Us Remastered: the Chapters page's 12 area pictures (gow3_chapter_art.cpp) from the
- * game's common.psarc (host path) into out_dir/area-<i>.png; the number written. */
+/* The Last of Us Remastered: the Chapters page's pictures (gow3_chapter_art.cpp) from the game's
+ * common.psarc (host path) into out_dir: area-<i>.png (12), sub-<g>.png (29 sub-chapters) and
+ * lb-<i>.png (Left Behind's 6 chapters); the number written. */
 int gow3gpu_chapter_art(const char *common_psarc, const char *out_dir);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned gow3gpu_symbol_count(void);

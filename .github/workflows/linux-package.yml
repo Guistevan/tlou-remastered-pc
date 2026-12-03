@@ -1,0 +1,116 @@
+# The Linux package of a release.
+#
+# The maintainer publishes each release from Windows (tools/publish_release.py, with the Windows
+# package). Publishing it starts this workflow, which builds the Linux runtime in an Arch Linux
+# container at the release's tag, packages it (tools/package_linux.sh) and attaches
+# TLOU-Remastered-linux.zip to the same release: the name launcher/updater.py looks for on Linux.
+#
+# Run it by hand (Actions > Linux package > Run workflow) to rebuild a release's package: it
+# then replaces the asset that is already there. A push to the branch linux-package-test builds
+# the package of that commit and keeps it as the run's artifact, attached to no release.
+name: Linux package
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [linux-package-test]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (v0.6.0, ...)"
+        required: true
+
+permissions:
+  contents: write   # attach the asset to the release
+
+concurrency:
+  group: linux-package-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+      ASSET: dist/TLOU-Remastered-linux.zip
+    steps:
+      - name: Build tools and libraries (README, Building > Linux)
+        run: |
+          pacman -Syu --noconfirm --needed git cmake ninja pkgconf python zip unzip github-cli patchelf \
+            vulkan-headers vulkan-icd-loader \
+            sdl3 ffmpeg fmt boost robin-map xxhash libx11 zydis glslang
+          # Arch has no package of the Vulkan Memory Allocator: its single header, at a release tag.
+          mkdir -p /usr/local/include/vma
+          curl -fsSL --retry 3 -o /usr/local/include/vma/vk_mem_alloc.h \
+            https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.3.0/include/vk_mem_alloc.h
+
+      - name: Check out the release's tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Build the runtime
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # The GPU library compiles by absolute path: keep the runner's path out of the asserts.
+          export CFLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=." CXXFLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=."
+          bash gow3_pc/build.sh
+          ls -la gow3_pc/out/gow3-probe
+
+      - name: Package
+        run: bash tools/package_linux.sh --no-build
+
+      - name: Check the package against the updater
+        run: |
+          python3 - "$ASSET" <<'EOF'
+          import sys, zipfile
+          sys.path.insert(0, "launcher")
+          import updater
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+          # A package may hold its files at the top or inside one folder.
+          tops = {n.split("/", 1)[0] + "/" for n in names if "/" in n}
+          prefixes = [""] + (list(tops) if len(tops) == 1 else [])
+          found = {r: next((p + r for p in prefixes if p + r in names), None) for r in updater.REQUIRED}
+          missing = [r for r, name in found.items() if name is None]
+          if missing:
+              sys.exit("missing from the package: " + ", ".join(missing))
+          # The updater restores each file's mode from the zip: programs must be stored executable.
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              not_exec = [r for r in ("TLOU-Launcher", "TLOU-Game", "python/bin/python3", "gow3_pc/out/gow3-probe")
+                          if not (z.getinfo(found[r]).external_attr >> 16) & 0o100]
+          if not_exec:
+              sys.exit("not stored executable in the zip: " + ", ".join(not_exec))
+          print(len(names), "files; every path the updater requires is there")
+          EOF
+          version=$(cat tools/VERSION)
+          [ "${{ github.event_name }}" = push ] || [ "v$version" = "$TAG" ] || \
+            echo "::warning::tools/VERSION is $version, the tag is $TAG"
+
+      - name: Smoke test the packaged launcher and Python
+        run: |
+          cd dist/TLOU-Remastered-linux
+          python/bin/python3 -c "import tkinter, PIL, ssl, sqlite3; print('python', tkinter.TkVersion, PIL.__version__)"
+          PYTHONPATH=gow3_pc/out/pydeps python/bin/python3 -c "import iced_x86; print('iced_x86 ok')"
+          python/bin/python3 tools/run_game.py --help > /dev/null && echo "run_game.py ok"
+
+      - name: Keep a test build as the run's artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TLOU-Remastered-linux
+          path: ${{ env.ASSET }}
+          compression-level: 0
+
+      - name: Attach to the release
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          replace=""
+          [ "${{ github.event_name }}" = workflow_dispatch ] && replace=--clobber
+          gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" $replace

@@ -46,6 +46,12 @@
 #define GOW3_MENU_SAVES_PAGE 0x3c9e51b4u
 #define GOW3_MENU_SAVES_TITLE 0x3c9e51b5u
 #define GOW3_MENU_SAVES_LIST 0x3c9e51b6u
+/* Saving over a save asks first on the game's Yes/No page (menu_exit_hook.h's opener): its Yes
+ * button, and its question (a text the text hook answers). */
+#define GOW3_MENU_SAVES_OVERWRITE_YES 0x3c9e51b7u
+#define GOW3_MENU_SAVES_OVERWRITE_TEXT 0x3c9e51b8u
+/* That Yes/No page (its hash on the page stack). */
+#define GOW3_MENU_CONFIRM_PAGE 0x960d2b9du
 /* Option sids (+0x34 of a toggle or slider), not texts; the save list's is the last one. */
 #define GOW3_MENU_PC_OPTION 0x3c9e5200u
 #define GOW3_MENU_SAVES_OPTION (GOW3_MENU_PC_OPTION + GOW3_MENU_PC_MAX_OPTIONS - 1)
@@ -319,7 +325,8 @@ static const Gow3Signature gow3_menu_page_open = {
     "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec e8 02 00 00 41 89 cd 41 89 d4 49 89 ff 31 c0 90", 0};
 static const Gow3Signature gow3_menu_page_back = {
     "55 48 89 e5 41 57 41 56 53 48 83 ec 58 48 89 fb 48 8b 4b 08 85 c9 74 6b c5 fa 10 83 54 0d 00 00", 0};
-enum { GOW3_MENU_PAGE_STACK = 0x878, GOW3_MENU_PAGE_TOP = 0xd28, GOW3_MENU_PAGE_STACK_SIZE = 32,
+enum { GOW3_MENU_STATE = 8, GOW3_MENU_STATE_SHOWN = 0xc,
+       GOW3_MENU_PAGE_STACK = 0x878, GOW3_MENU_PAGE_TOP = 0xd28, GOW3_MENU_PAGE_STACK_SIZE = 32,
        GOW3_MENU_PAGE_OBJECT_HASH = 0x10 };
 /* The menu's per-frame update (update 1.11: 0x313330, update(menu, ...), called once a frame by
  * the main loop; the dispatcher runs inside it). The save data dialog opens on the save system's
@@ -329,6 +336,35 @@ static const Gow3Signature gow3_menu_update_site = {
     "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 49 89 fd 48 8d 0d ?? ?? ?? ?? 4c 8d 25 ?? ?? ?? ?? "
     "49 89 d7 48 8d 15 ?? ?? ?? ?? bf eb ce ff 74", 0};
 enum { GOW3_MENU_UPDATE_LENGTH = 6 };
+
+/* The footer (update 1.11: 0x2fa5a0) draws, for the page flag 0x10000000, the cinematics' two
+ * prompts: Square SUBTITLES ON/OFF, then Triangle COMMENTARY ON/OFF unless a check jumps past it
+ * (the je at +0x16 of this signature). The save list uses only the first (its "CONTINUE WITHOUT
+ * SAVING"): the je goes to a stub that also jumps past the second while *flag is set. */
+static const Gow3Signature gow3_menu_footer_commentary = {
+    "48 8d 0d ?? ?? ?? ?? 8b 85 e8 fd ff ff 44 8a ad ff fc ff ff 3b 01 0f 84 ?? ?? ?? ?? "
+    "48 8d 05 ?? ?? ?? ?? 48 8b 00 80 b8 e4 33 00 00 00", 0};
+enum { GOW3_MENU_COMMENTARY_SKIP = 0x16, GOW3_MENU_COMMENTARY_LENGTH = 6 };
+/* The stub for the je at site (its 6 bytes as they were): its own jump when taken, else past the
+ * prompt while *flag != 0, else on after the je. 47 bytes. */
+static inline unsigned gow3_menu_build_commentary_stub(unsigned char *out, uintptr_t flag, const unsigned char *site) {
+    int32_t relative;
+    memcpy(&relative, site + 2, 4);
+    const uint64_t next = (uint64_t)(uintptr_t)site + GOW3_MENU_COMMENTARY_LENGTH, skip = next + (uint64_t)(int64_t)relative;
+    unsigned k = 0;
+    out[k++] = 0x74; out[k++] = 31;                                        /* je skip */
+    out[k++] = 0x50;                                                       /* push rax */
+    out[k++] = 0x48; out[k++] = 0xb8; memcpy(out + k, &flag, 8); k += 8;  /* mov rax, flag */
+    out[k++] = 0x83; out[k++] = 0x38; out[k++] = 0x00;                     /* cmp dword [rax], 0 */
+    out[k++] = 0x58;                                                       /* pop rax */
+    out[k++] = 0x75; out[k++] = 14;                                        /* jne skip */
+    static const unsigned char jump[] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+    memcpy(out + k, jump, sizeof(jump)); k += sizeof(jump);               /* jmp [next] */
+    memcpy(out + k, &next, 8); k += 8;
+    memcpy(out + k, jump, sizeof(jump)); k += sizeof(jump);               /* skip: jmp [skip] */
+    memcpy(out + k, &skip, 8); k += 8;
+    return k;
+}
 
 /* The calls (e8 rel32) to `target` in code[0, size), at most `max`; returns how many there are. */
 static inline unsigned gow3_menu_find_calls(const unsigned char *code, uint64_t size, uint64_t target,

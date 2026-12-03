@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <vector>
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
@@ -19,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_low_vram.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_xess.h"
 
 #include <vk_mem_alloc.h>
 
@@ -770,6 +774,58 @@ bool Instance::CreateDevice() {
         std::printf("GPU: sparse binds on queue family %u (the graphics family %u has none)\n",
                     sparse_queue_family_index, queue_family_index);
     }
+    // gow3 21 Nov 2026 (Arc B580): Intel's Windows driver gives the graphics family one queue
+    // (AMD's too), so there was no copy queue: no batched window fetch, and GOW3_FETCH_NO_BLOCK
+    // and GOW3_SHARE_UNFINISHED_WRITES did nothing. Every write fault into GPU data was a
+    // one-page read on the GPU command thread (a level load: ~6,000 in 5 s, frames of 160-500 ms).
+    // A queue of another family takes the copies then, a transfer-only family first (the copy
+    // engine), and buffers are shared between the two families (concurrent sharing).
+    // Measured on Intel only, so by default only Intel's drivers get it; AMD's (Windows, RADV)
+    // also have one graphics queue but keep the old path until it is tested there.
+    // GOW3_COPY_FAMILY=1: on any GPU; =0: no copy queue, as before.
+    copy_queue_family_index = queue_family_index;
+    const bool copy_family_wanted = [this] {
+        const char* env = std::getenv("GOW3_COPY_FAMILY");
+        if (env && env[0]) {
+            return env[0] != '0';
+        }
+        return driver_id == vk::DriverId::eIntelProprietaryWindows ||
+               driver_id == vk::DriverId::eIntelOpenSourceMESA;
+    }();
+    if (queue_count < 2 && copy_family_wanted) {
+        std::optional<u32> copy_family;
+        for (u32 i = 0; i < family_properties.size(); ++i) {
+            const auto flags = family_properties[i].queueFlags;
+            if (i == queue_family_index || i == sparse_queue_family_index ||
+                !family_properties[i].queueCount ||
+                !(flags & (vk::QueueFlagBits::eTransfer | vk::QueueFlagBits::eCompute))) {
+                continue;
+            }
+            const bool transfer_only =
+                !(flags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute));
+            if (!copy_family ||
+                (transfer_only && (family_properties[*copy_family].queueFlags &
+                                   vk::QueueFlagBits::eCompute))) {
+                copy_family = i;
+            }
+        }
+        if (copy_family) {
+            copy_queue_family_index = *copy_family;
+            buffer_queue_families = {queue_family_index, *copy_family};
+            queue_infos.push_back(vk::DeviceQueueCreateInfo{
+                .queueFamilyIndex = *copy_family,
+                .queueCount = 1,
+                .pQueuePriorities = queue_priorities.data(),
+            });
+            std::printf("GPU: urgent copies on queue family %u (the graphics family %u has one "
+                        "queue; GOW3_COPY_FAMILY=0: none)\n",
+                        *copy_family, queue_family_index);
+        }
+    } else if (queue_count < 2) {
+        std::printf("GPU: no copy queue (the graphics family %u has one queue; "
+                    "GOW3_COPY_FAMILY=1 takes one of another family)\n",
+                    queue_family_index);
+    }
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
@@ -784,6 +840,26 @@ bool Instance::CreateDevice() {
                 enabled_extensions.size() < enabled_extensions.capacity()) {
                 enabled_extensions.push_back(name);
             }
+        }
+    }
+    // gow3 20 Nov 2026 (after SpartanPort #1276): XeSS (vk_xess.h) asks for device extensions of
+    // its own. They are enabled only when it is the upscaler the game starts with, so the device
+    // is the same as before without it.
+    const bool xess_selected = Xess::SelectedAtStart() && Xess::LibraryAvailable();
+    bool xess_extensions = false; ///< all of XeSS's extensions are enabled
+    if (xess_selected) {
+        const auto xess_names = Xess::DeviceExtensions(*instance, physical_device);
+        xess_extensions = !xess_names.empty();
+        for (const char* name : xess_names) {
+            const bool already =
+                std::any_of(enabled_extensions.begin(), enabled_extensions.end(),
+                            [&](const char* e) { return std::string_view{e} == name; });
+            const bool added = already || (enabled_extensions.size() < enabled_extensions.capacity() &&
+                                           add_extension(name));
+            if (!added) {
+                std::printf("XeSS: device extension %s unavailable\n", name);
+            }
+            xess_extensions = xess_extensions && added;
         }
     }
     vk::StructureChain device_chain = {
@@ -1033,7 +1109,33 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
     }
 
-    auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
+    // gow3 20 Nov 2026: XeSS's device features (xessVKGetRequiredDeviceFeatures) are patched
+    // into the chain only with its extensions. The chain as it was is the way back when the
+    // device cannot be created with them: the game starts, FSR 3.1 runs and the menu says why.
+    std::optional<decltype(device_chain)> plain_chain;
+    bool xess_patched = false;
+    if (xess_selected) {
+        plain_chain.emplace(device_chain);
+        void* head = &device_chain.get<vk::PhysicalDeviceFeatures2>();
+        if (xess_extensions && Xess::PatchDeviceFeatures(*instance, physical_device, head)) {
+            device_chain.get<vk::DeviceCreateInfo>().pNext = head;
+            xess_patched = true;
+        }
+        Xess::SetDeviceReady(xess_patched,
+                             xess_extensions ? "the graphics driver does not offer the features "
+                                               "XeSS needs"
+                                             : "the graphics driver does not offer the extensions "
+                                               "XeSS needs");
+    }
+    auto created = physical_device.createDeviceUnique(device_chain.get());
+    if (xess_patched && created.result != vk::Result::eSuccess) {
+        std::printf("XeSS: device creation with its features failed (%s); creating it without\n",
+                    vk::to_string(created.result).c_str());
+        Xess::SetDeviceReady(false, "the device could not be created with the features XeSS needs");
+        created = physical_device.createDeviceUnique(plain_chain->get());
+    }
+    const vk::Result device_result = created.result;
+    auto dev = std::move(created.value);
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
         return false;
@@ -1051,6 +1153,8 @@ bool Instance::CreateDevice() {
     present_queue = device->getQueue(queue_family_index, queue_count > 2 ? 2 : 0);
     if (queue_count > 1) {
         copy_queue = device->getQueue(queue_family_index, 1);
+    } else if (copy_queue_family_index != queue_family_index) {
+        copy_queue = device->getQueue(copy_queue_family_index, 0);
     }
     std::printf("GPU: presents on %s\n",
                 queue_count > 2 ? "their own queue (GOW3_PRESENT_QUEUE=0: the graphics queue)"

@@ -225,12 +225,22 @@ and press Play. Nothing else needs installing. After that, a shortcut with the g
 beside the launcher. `TLOU Game.exe` starts the game directly with the last settings selected in
 the launcher.
 
+### Preorder outfits
+
+For CUSA00552 with update 1.11, put your Joel and Ellie preorder DLC PKGs in
+the `dlc` subfolder of the selected game folder, beside the directory's
+`eboot.bin`. Complete the main campaign at least once on any difficulty.
+Both outfits then appear under **Bonuses → Unlocks → Skins**, bringing the
+total to 21 with both PKGs installed. Redeem them for free in that menu and
+equip them after loading a campaign chapter.
+
 ### From this repository
 
 Needs Python 3.10 or newer.
 
 1. Put the game folder `CUSA00552` next to this repository's folder, and the update next to it as
-   `CUSA00552-patch` (or name another update folder with `TLOU_UPDATE=<folder>`). An update you
+   `CUSA00552-patch` (or choose another update folder in the launcher's Folders window, or with
+   `TLOU_UPDATE=<folder>`; PLAY warns when the game has no update 1.11). An update you
    only have as a PKG unpacks there with `python tools/install_update.py <update.pkg> <game folder>`.
 2. Build the runtime (below), then start the game with `launcher/TLOU Launcher.exe`,
    `Start-TLOU.cmd`, or `python tools/probe_tlou.py --boot --seconds 0 [--game <game folder>]`.
@@ -445,9 +455,20 @@ checkout: `python3 -m pip install --no-cache-dir --target gow3_pc/out/pydeps ice
   [Uncharted: The Nathan Drake Collection port](https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port).
 - **NVIDIA DLSS:** DLAA uses NVIDIA DLSS technology through the DLSS bridge adapted from
   [IFreemz/shadPS4-Bloodborne-DLSS-FSR](https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR)
-  (MIT). NVIDIA, RTX and DLSS are trademarks of NVIDIA Corporation.
+  (MIT). The release package carries NVIDIA's unmodified `nvngx_dlss.dll` (DLSS SDK 310.9.16) and the
+  bridge `gow3_dlss.dll`, with NVIDIA's license under `licenses/nvidia-dlss`; a build from source gets
+  them with `tools/fetch_aa_files.sh dlss` (needs MSVC). It runs on NVIDIA RTX cards. NVIDIA, RTX and
+  DLSS are trademarks of NVIDIA Corporation.
 - AMD FSR 4: the v07 INT8 model as built by [Q2RTX](https://github.com/FireBurn/Q2RTX) from AMD's
   MIT-licensed FidelityFX SDK source.
+- **Intel XeSS:** the XeSS option follows VHXXIII's XeSS anti-aliasing for
+  [SpartanPort](https://github.com/FelipePrado0/SpartanPort/pull/1276) and loads Intel's unmodified
+  `libxess.dll` (Intel Simplified Software License; `tools/fetch_aa_files.sh xess`, and in the
+  release package with its license under `licenses/xess`) at run time. It runs on GPUs with
+  `VK_EXT_mutable_descriptor_type` (not on a GTX 10 series card or Intel's UHD 630, for example) and
+  needs the Microsoft Visual C++ 2015-2022 Redistributable (x64); elsewhere FSR 3.1 runs. The
+  headers in `gow3_pc/gpu/third_party/xess` are Intel's (MIT). Intel and XeSS are trademarks of
+  Intel Corporation.
 - Third-party code: FSR (AMD), imgui, magic_enum, miniz, xbyak, LibAtrac9, FFmpeg, SDL3, PkgTool
   (LibOrbisPkg, LGPL-3.0).
 - Licensed under the GNU GPL v2 or later (see `LICENSE`).

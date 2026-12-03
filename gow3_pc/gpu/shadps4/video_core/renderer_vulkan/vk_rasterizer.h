@@ -131,6 +131,13 @@ public:
     /// Returns true when the task was handed to the recording thread (not run yet).
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
                     u64 toggle = Gow3Toggle::PipelinedTasks);
+    /// gow3: GOW3_EARLY_SUBMIT=1: the frame's work goes to the GPU in parts while it is
+    /// recorded, so the GPU starts drawing before the frame is complete (GPU command thread).
+    void MaybeSubmitEarly();
+    void NoteDispatchOrigin(u64 pgm_hash, bool asc); ///< GOW3_ASC_STATS diagnostics
+    u32 draws_since_submit = 0;
+    std::chrono::steady_clock::time_point last_early_submit{};
+    std::atomic<u64> early_submits{0};
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {
@@ -320,6 +327,8 @@ private:
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
     bool BindResources(const Pipeline* pipeline);
+    /// gow3: the draw samples the scene's materials (texture LOD bias while upscaling).
+    [[nodiscard]] bool SceneMaterialDraw(const GraphicsPipeline& pipeline);
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
     /// gow3: a stage's resolved textures remembered by its prepared T# hashes
@@ -365,6 +374,8 @@ private:
 
     /// Display pass: counts the frame (Gow3Stats::gpu_frames) and, with GOW3_BUFFER_STATS, the lag.
     void NoteFrameStart();
+    /// GOW3_GPU_PROFILE_FRAME: the last draw used the frame marker's pixel shader.
+    bool profile_frame_marker = false;
     /// gow3: a new frame for the camera tracking and the upscaler; `frame` is the finished one.
     void StartFrame(VideoCore::ImageId frame);
     /// tlou: GOW3_FRAME_CS=<hash>,...: compute shaders writing the finished frame into a display

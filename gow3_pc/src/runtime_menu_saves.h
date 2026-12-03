@@ -17,16 +17,27 @@ void runtime_menu_saves_page_added(void);
 /* The menu update hook's helper (menu, the update's esi). */
 ABI void runtime_menu_saves_update(void *menu, uint32_t unused);
 /* A list dialog's first opening (type 1 save, 2 load; delete keeps the overlay list): its rows go
- * to the page (labels UTF-8, pictures PNG paths or NULL, chapters the saves' sub-chapter names);
+ * to the page (labels UTF-8, pictures PNG paths or NULL, chapters the saves' details, the sub-chapter name first);
  * 1 when the page will show them (the dialog is then answered "cancelled"), 0 to use the overlay
  * list. */
 int runtime_menu_saves_open(int type, int count, int new_first, const char *const *labels,
                             const char *const *pictures, const char *const *chapters);
-/* The row chosen on the page (once; -1 none): the replayed button's dialog answers with it. */
+/* The row chosen on the page (once; -1 none): the replayed button's dialog answers with it.
+ * GOW3_MENU_SAVES_NO_SAVE: the footer's "CONTINUE WITHOUT SAVING" was pressed, the dialog is
+ * answered "cancelled" (the game then asks whether to start without saving). */
 int runtime_menu_saves_take_choice(void);
+#define GOW3_MENU_SAVES_NO_SAVE (-2)
+/* 1 while the page offers to go on without saving (the save list of a new game or a chapter,
+ * from the difficulty choice): the footer's Square prompt, from the text hook. */
+int runtime_menu_saves_no_save_offered(void);
+/* Nonzero while that footer shows: the footer's Triangle prompt (COMMENTARY ON/OFF, drawn with
+ * the Square one) is skipped (src/menu_pc_hook.h's stub reads it). */
+const int *runtime_menu_saves_commentary_flag(void);
 /* From the dispatcher hook: the button pressed last (the one a dialog comes from, pressed again
  * once a row is chosen). */
 void runtime_menu_saves_note_button(uint32_t hash);
+/* The game's Yes/No page opener (menu_exit_hook.h): saving over a save asks there first. */
+void runtime_menu_saves_set_confirm(void *open);
 /* A press (inside the dispatcher): 1 when it was the list's (the shown row is chosen). */
 int runtime_menu_saves_button(void *menu, uint32_t hash);
 /* The list's binding (runtime_menu_pc_binding, for GOW3_MENU_SAVES_OPTION). */

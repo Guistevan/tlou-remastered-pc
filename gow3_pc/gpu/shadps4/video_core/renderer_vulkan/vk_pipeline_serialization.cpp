@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vk_volumetric_light.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 
 namespace Serialization {
@@ -70,10 +71,15 @@ static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx) {
     const u32 lanes = Shader::Optimization::LaneCoarsening(pgm_hash);
     // gow3 12 Nov 2026: and The Last of Us' quarter-size depth written at the ambient shadows'
     // pixels (quarter_depth_pass.cpp), "_qd2".
-    return fmt::format("{:#018x}_{}{}{}{}", pgm_hash, perm_idx,
+    // gow3 23 Nov 2026: and the flat buffer as a uniform block (Shader::FlatbufUniform), "_fu".
+    // gow3 24 Nov 2026: and the ambient occlusion's center reads on a texel's center
+    // (ao_center_texel_pass.cpp, #58), "_aoc".
+    return fmt::format("{:#018x}_{}{}{}{}{}{}", pgm_hash, perm_idx,
                        Shader::Optimization::MultiwaveLdsBarriers(pgm_hash) ? "_lds4" : "",
                        lanes > 1 ? fmt::format("_lanes{}", lanes) : std::string{},
-                       Shader::Optimization::QuarterDepthPointSample(pgm_hash) ? "_qd2" : "");
+                       Shader::Optimization::QuarterDepthPointSample(pgm_hash) ? "_qd2" : "",
+                       Shader::Optimization::AoCenterTexel(pgm_hash) ? "_aoc" : "",
+                       Shader::FlatbufUniform() ? "_fu" : "");
 }
 } // namespace Serialization
 
@@ -1303,7 +1309,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileSPV(VolumetricLight::ModuleCode(program->info, spv), instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -1321,7 +1327,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
-            module = CompileSPV(spv, instance.GetDevice());
+            module = CompileSPV(VolumetricLight::ModuleCode(it_pgm.value()->info, spv),
+                                instance.GetDevice());
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
@@ -1763,7 +1770,8 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
                                           stage->perm_idx) &&
                         !StaleRenderSize(stage->program->info, spv)) {
                         const auto module_started = std::chrono::steady_clock::now();
-                        stage->module = CompileSPV(spv, stage->device);
+                        stage->module = CompileSPV(
+                            VolumetricLight::ModuleCode(stage->program->info, spv), stage->device);
                         module_time = ElapsedNs(module_started);
                         warm.module_ns += module_time;
                         ++warm.modules;

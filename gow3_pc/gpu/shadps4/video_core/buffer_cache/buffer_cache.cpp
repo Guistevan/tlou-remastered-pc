@@ -522,12 +522,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         LOG_INFO(Render_Vulkan, "Buffer arenas of {} MiB (driver buffer limit {} MiB)",
                  arena_page_size >> 20, instance.GetMaxBufferSize() >> 20);
     }
+    const auto families = instance.BufferQueueFamilies(); // as the arenas (Buffer)
     const vk::BufferCreateInfo probe_ci = {
         .flags =
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
         .size = arena_page_size,
         .usage = ARENA_USAGE,
-        .sharingMode = vk::SharingMode::eExclusive,
+        .sharingMode = families.empty() ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent,
+        .queueFamilyIndexCount = static_cast<u32>(families.size()),
+        .pQueueFamilyIndices = families.data(),
     };
     const vk::DeviceBufferMemoryRequirements req_info = {
         .pCreateInfo = &probe_ci,
@@ -763,6 +766,9 @@ void BufferCache::RunGuestCopy(const Gow3Copy::Item& item) {
 
 // Small guest copies run on the recording thread (it spins for work: no wakeup, and it is
 // idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
+// gow3 21 Nov 2026: SpartanPort 86b69e1 runs them on the copy threads by default (+3.5% in God
+// of War III); here that lost the Vulkan device twice in two runs of the walking route (107 and
+// 127 s), so they stay on the recording thread.
 void BufferCache::SmallGuestCopy(const Gow3Copy::Item& item) {
     if (scheduler.IsRecordingDeferred() && !Gow3Toggle::Disabled(Gow3Toggle::PoolSmallCopies)) {
         scheduler.RecordHostCopy([item] { item.run(item); });
@@ -4051,6 +4057,26 @@ void BufferCache::PollPeeks() {
             old.assign(values, values + count);
         }
         ++scanned;
+        // GOW3_VOL_TRACE (vk_rasterizer.cpp): a volumetric resolve's indirect draw arguments
+        // (slot 0x55) or count (0x56) as the GPU wrote them.
+        if ((peek.tag == 0xad16e118 || peek.tag == 0xca25dbad) &&
+            (peek.slot == 0x55 || peek.slot == 0x56)) {
+            static int lines = 0;
+            if (lines++ < 6000) {
+                const auto* words = reinterpret_cast<const u32*>(peek.mapped);
+                std::string text;
+                for (u64 i = 0; i < std::min<u64>(count, 10); ++i) {
+                    text += fmt::format(" {}", words[i]);
+                }
+                std::printf("Volumetric trace %s ps %08llx t=%.1f @%#llx:%s\n",
+                            peek.slot == 0x55 ? "args" : "count",
+                            static_cast<unsigned long long>(peek.tag), peek.ms,
+                            static_cast<unsigned long long>(peek.address), text.c_str());
+                std::fflush(stdout);
+            }
+            peeks.pop_front();
+            continue;
+        }
         // 1c957b01's constant block (slot 1, read before the dispatch): dwords 60-72 and 155-171
         // (68: the step time factor, 160: the step count), 30 s in, 12 dispatches.
         if (peek.tag == 0x1c957b01 && peek.slot == 1 && peek.phase == 0 && peek.ms > 30000 && peek.size >= 688) {
@@ -4787,7 +4813,7 @@ bool BufferCache::SideQueueFetch(std::span<const std::pair<VAddr, u64>> pieces, 
         urgent_pool = Vulkan::Check<"urgent copy pool">(device.createCommandPoolUnique({
             .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer |
                      vk::CommandPoolCreateFlagBits::eTransient,
-            .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+            .queueFamilyIndex = instance.GetCopyQueueFamilyIndex(),
         }));
         urgent_cmd = Vulkan::Check<"urgent copy buffer">(device.allocateCommandBuffers({
             .commandPool = *urgent_pool,

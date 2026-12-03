@@ -546,7 +546,7 @@ static struct {
 } save_dialog;
 /* Load Game on the game's menu page (runtime_menu_saves.c): the rows it shows, by name. */
 static struct { char dirs[33][32]; int has_new, type; } save_page;
-static char save_labels[33][200], save_icons[33][720], save_rows[33][160], save_chapters[33][128];
+static char save_labels[33][200], save_icons[33][720], save_rows[33][160], save_chapters[33][320];
 static void save_label(char *out, size_t size, const char *dir) {
     unsigned char param[RUNTIME_SAVE_PARAM_SIZE];
     if (runtime_savedata_param(USER_ID,dir,param)) { snprintf(out,size,"%s",dir); return; }
@@ -577,13 +577,14 @@ static void save_row(char *out, size_t size, const char *dir) {
     const char *title=(const char *)param, *subtitle=(const char *)param+128;
     snprintf(out,size,"%.60s - %s",subtitle[0] ? subtitle : title[0] ? title : dir,when);
 }
-/* The chapter a save was made in: the first line of its detail ("Sewers" in the game's language). */
+/* A save's detail, in the game's language: the chapter it was made in ("Sewers"), then the
+ * completion and play time ("52% Complete (9h3min)") and the collectibles, one per line. */
 static void save_chapter(char *out, size_t size, const char *dir) {
     unsigned char param[RUNTIME_SAVE_PARAM_SIZE];
     out[0]=0;
     if (runtime_savedata_param(USER_ID,dir,param)) return;
     const char *detail=(const char *)param+256;
-    size_t n=0; while (n<size-1 && n<1024 && detail[n] && detail[n]!='\n') ++n;
+    size_t n=0; while (n<size-1 && n<1024 && detail[n]) ++n;
     memcpy(out,detail,n); out[n]=0;
 }
 static ABI int32_t save_init(void) { return dialog_init(2); }
@@ -618,6 +619,13 @@ static ABI int32_t save_open(const unsigned char *p) {
     /* The replayed button (Load Game, Save Game, ...): the save chosen on the game's menu page, at
      * once (the same dialog type as the page showed). */
     const int pick=runtime_menu_saves_take_choice();
+    if (pick==GOW3_MENU_SAVES_NO_SAVE && (int)type==save_page.type) {
+        /* "Continue without saving": answered as Back was in the overlay list. */
+        save_dialog.result=SAVE_RESULT_CANCELED;
+        dialogs[2].status=DIALOG_FINISHED; dialogs[2].button=0;
+        puts("Runtime: SaveDataDialog list: continue without saving (on the game's menu page)");
+        return 0;
+    }
     if (pick>=0 && (int)type==save_page.type) {
         const int at=pick-save_page.has_new;
         if (at<0 && save_dialog.has_new) {
@@ -928,10 +936,16 @@ static void playgo_find_absent(const unsigned char *dat,size_t size) {
 }
 static ABI int32_t playgo_init(const void *params) {
     (void)params;
-    int fd=(int)runtime_file_open("/app0/sce_sys/playgo-chunk.dat",0,0);
+    /* 21 Nov 2026: a dump without playgo-chunk.dat had 1 chunk here; the game called it a stub
+     * package and its first save load stopped at an assertion (PrefetchChunkSet: the
+     * "languages" set names chunk ids up to 63, each PLAYGO_BAD_CHUNK). Without the file: the
+     * 64 chunks of TLOU's package, all local (missing dubs are then not detected here; the
+     * launcher hides them from the menu). GOW3_PLAYGO_CHUNK_DAT=0 ignores the file (test). */
+    const char *use_dat=getenv("GOW3_PLAYGO_CHUNK_DAT");
+    int fd=use_dat && use_dat[0]=='0' ? -1 : (int)runtime_file_open("/app0/sce_sys/playgo-chunk.dat",0,0);
     static unsigned char dat[65536];
     int64_t size=0;
-    playgo_chunks=1;
+    playgo_chunks=64;
     memset(playgo_absent,0,sizeof(playgo_absent));
     int lang=language();
     __atomic_store_n(&playgo_language_mask,lang>=0 && lang<48 ? UINT64_C(1)<<(63-lang) : 0,__ATOMIC_RELAXED);

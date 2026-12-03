@@ -17,7 +17,7 @@
 namespace Gow3Settings {
 
 enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, UpscalerFsr411 = 3,
-                      UpscalerTaa = 4, UpscalerDlss = 5, UpscalerCount };
+                      UpscalerTaa = 4, UpscalerDlss = 5, UpscalerXess = 6, UpscalerCount };
 /// FSR 4 v07 or FSR 4.1.1: the same inputs, settings and placement in the frame.
 inline bool IsFsr4(int upscaler) {
     return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
@@ -76,6 +76,9 @@ struct Values {
     /// Set by the presenter: the game's image and the window it is shown in, in pixels.
     std::atomic<int> image_width{0}, image_height{0}, window_width{0}, window_height{0};
     std::atomic<int> frames_queued{1};
+    /// 25 Nov 2026: anisotropic filtering forced on the game's mipmapped textures (2, 4, 8 or
+    /// 16x); 0 keeps the game's own samplers. Live: new samplers from the next frame.
+    std::atomic<int> anisotropic_filter{0};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
     std::atomic<int> engine_fps{120};
@@ -105,6 +108,11 @@ struct Values {
     /// DLSS (gow3_dlss.dll, NVIDIA RTX) is ready, or why not (null before the device exists).
     std::atomic<bool> dlss_supported{false};
     std::atomic<const char*> dlss_problem{nullptr};
+    /// XeSS (libxess.dll, Windows): offered when the library is there; it runs in this session
+    /// only when it was the upscaler at start (the device is created for it), else from the next.
+    /// xess_problem: why it does not run now, or null.
+    std::atomic<bool> xess_supported{false}, xess_ready{false};
+    std::atomic<const char*> xess_problem{nullptr};
     /// Set by the renderer: temporal anti-aliasing can run in this game (the camera from the
     /// motion blur's velocity pass, in a game that has one).
     std::atomic<bool> temporal_aa_available{false};
@@ -121,6 +129,12 @@ struct Values {
     /// sensitivity and the zoom's own slowdown (src/runtime_mouselook.c). 10-200%; 100% is a fifth of
     /// that slowdown's turn, the player's choice in the sniper scene.
     std::atomic<float> mouse_scope_sens{1.0f};
+    /// 23 Nov 2026: off, a scope turns with the aim sensitivity alone (no zoom slowdown, no
+    /// scope sensitivity).
+    std::atomic<bool> mouse_scope_on{true};
+    /// 22 Nov 2026 (GitHub #211): pushing a dumpster or a pallet, the mouse steers the object and
+    /// the camera follows it (the 20 Nov behaviour) instead of the Part I style free camera.
+    std::atomic<bool> push_steer_classic{false};
     /// 11 Nov 2026: the walk key (key map "walk") toggles instead of acting while held, and how
     /// far the left stick goes while walking.
     std::atomic<bool> walk_toggle{false};
@@ -165,6 +179,10 @@ void Load();
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411);
 /// After device creation: DLSS availability; a DLSS setting falls back to FSR 3.1 without it.
 void ConfigureDlssSupport(bool available, const char* problem);
+/// After device creation: libxess.dll is there (`available`) and the device was created for XeSS
+/// (`ready`). XeSS chosen at start without both falls back to FSR 3.1; chosen in the menu it is
+/// kept and runs from the next start.
+void ConfigureXessSupport(bool available, bool ready, const char* problem);
 /// Startup-patched scene dimensions cannot change until run.sh prepares a new image.
 bool FixedRenderSession();
 int RenderPreset();
