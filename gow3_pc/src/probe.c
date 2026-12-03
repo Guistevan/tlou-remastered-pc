@@ -1094,6 +1094,15 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
         const int barrel_palette = is_barrel_palette(color);
         float position[3];
         memcpy(position, point, sizeof(position));
+        /* Two university flares use the wider radius. The third uses
+         * the same animated palette and a smaller authored radius. */
+        static const float third_flare_origin[] = {140.180f, 8.612f, 35.247f};
+        const int flare_range = radius == 5.25f ||
+            (radius == 4.5f && light_distance_squared(position, third_flare_origin) < 0.01f);
+        const int university_flare = light_type == 1 && flare_range &&
+            power == 1.0f && color[0] > 0.0f &&
+            fabsf(color[1] - color[0] * 0.16904f) < color[0] * 0.001f &&
+            fabsf(color[2] - color[0] * 0.16904f) < color[0] * 0.001f;
         const int lakeside_barrel = (light_type == 1 ||
             (light_type == 3 && !molotov && !muzzle_flash && !flamethrower)) &&
             color[0] > color[1] && color[1] > color[2] && color[2] >= 0.0f &&
@@ -1108,7 +1117,7 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
               fabsf(color[2] - 0.4f) < 0.0001f) ||
              (fabsf(color[0] - 1.0f) < 0.0001f && fabsf(color[1] - 0.758f) < 0.0001f &&
               fabsf(color[2] - 0.5f) < 0.0001f));
-        const int promote = molotov || muzzle_flash || flamethrower || barrel || kerosene_lantern;
+        const int promote = molotov || muzzle_flash || flamethrower || barrel || kerosene_lantern || university_flare;
         if (trace_fire_shadow_selection && color[0] > 0.0f &&
             color[1] > color[0] * 0.3f && color[1] < color[0] * 0.99f &&
             color[2] < color[0] * 0.78f) {
@@ -1120,6 +1129,17 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
         if (promote || barrel_fill) {
             _Alignas(16) unsigned char adjusted[0xa0];
             memcpy(adjusted, point, sizeof(adjusted));
+            if (university_flare) {
+                static const float shadow_fade[] = {16.0f, 24.0f};
+                configure_lantern_shadow(adjusted, flags);
+                apply_barrel_source_color(adjusted, color);
+                /* Match the lantern at the flare's measured full output. */
+                const float intensity = 0.60f * fminf(color[0] / 1.42236f, 1.0f);
+                memcpy(adjusted + 0x34, &intensity, sizeof(intensity));
+                memcpy(adjusted + 0x5c, shadow_fade, sizeof(shadow_fade));
+                submit(lights, view, adjusted, mask);
+                return;
+            }
             if (barrel_fill) {
                 /* The unshadowed glow can wash out the exterior light's
                  * shadows around the rim. Keep a small glow for the embers. */

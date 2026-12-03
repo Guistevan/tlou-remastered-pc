@@ -24,6 +24,14 @@ The point-light hook recognizes rifle and shotgun flashes by their shared RGB ra
 
 Compare ON and OFF in Photo Mode during a shot from each weapon. Keep the same scene and expose a nearby floor or wall behind a character or prop so the projected shadow can be seen. The combined Windows ZIP was confirmed in game with all three effects.
 
+### University signal flares
+
+In the point-light hook at `0xA635E4`, match type 1 and unit power with green and blue each approximately 0.16904 times red. Two emitters use a 5.25-unit radius. The third uses 4.5 units and is identified near world position (140.180, 8.612, 35.247).
+
+Apply the shared lantern shadow profile to the copied descriptor, preserving the original red hue and emitter position. Scale the lantern intensity by the flare's current red output divided by its measured peak of 1.42236, capped at 1, to retain the authored brightness animation. Use the 16–24 unit shadow fade and submit the result through the original point-light constructor. The existing Extra Shadows toggle controls all three emitters.
+
+With CUSA00552 01.11, compare Extra Shadows ON and OFF in Photo Mode at all three flares. With ON, look for red light and projected shadows on nearby surfaces. All three were confirmed in the Windows test.
+
 ## Build and validate
 
 Integrate the source changes into the full port checkout and configure the Windows CMake/Ninja toolchain with the port dependencies. Run `ninja -C gow3_pc/out/gpu gow3-probe` from the root when that directory is your configured build. Use the result with a CUSA00552 01.11 installation and retain the installed volumetric shader cache.
