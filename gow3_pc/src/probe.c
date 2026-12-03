@@ -1184,6 +1184,41 @@ static ABI void submit_fire_point_light(void *lights, void *view, const unsigned
     submit(lights, view, point, mask);
 }
 
+/* Campaign instances of the shared workbench actor, resolved from the
+ * named workbench transforms in the world scene archives. These placements
+ * have yaw-only rotations, stored here as the quaternion's Y and W. */
+static const struct {
+    float position[3];
+    float yaw_y, yaw_w;
+} workbench_instances[] = {
+    {{-142.401596f,  17.000000f,   45.749279f},  1.0000000f,  0.0000000f}, /* Bill's church */
+    {{ 275.814789f,  -4.570739f,  381.226013f},  0.9848078f, -0.1736481f}, /* Pittsburgh camp */
+    {{  36.926949f,   2.599829f,  123.912003f},  1.0000000f,  0.0000000f}, /* Pittsburgh hotel */
+    {{ -91.392532f,   2.324742f,  175.583099f},  0.7071069f,  0.7071066f}, /* Pittsburgh office */
+    {{ 416.765015f, -20.488230f,  183.625595f},  0.9762960f,  0.2164395f}, /* Outskirts museum */
+    {{-233.198593f,   5.196384f,  171.923996f}, -0.7071066f,  0.7071069f}, /* Suburbs */
+    {{ -74.865097f,  -2.202228f,  -21.242161f},  0.7071069f,  0.7071066f}, /* Tommy's Dam */
+    {{ -65.163551f,  -4.861104f,  471.823608f},  0.7071069f, -0.7071066f}, /* University depot */
+    {{ 149.104706f,   3.757298f,   30.066650f},  1.0000000f,  0.0000000f}, /* University lab */
+    {{-149.283096f,   3.005059f, -207.137604f},  1.0000000f,  0.0000000f}, /* Bus Depot */
+    {{-132.572205f, -12.071030f, -535.618713f},  0.9762960f,  0.2164395f}, /* Tunnel */
+};
+
+static void workbench_lamp_origin(unsigned index, float origin[4]) {
+    /* The bulb's local offset agrees with the captured museum, depot and
+     * tunnel lamp emitters after applying the model instance transform. */
+    const float local_x = 1.5906f, local_y = 1.6041f, local_z = -0.4975f;
+    const float y = workbench_instances[index].yaw_y;
+    const float w = workbench_instances[index].yaw_w;
+    const float sin_yaw = 2.0f * y * w;
+    const float cos_yaw = 1.0f - 2.0f * y * y;
+    const float *position = workbench_instances[index].position;
+    origin[0] = position[0] + cos_yaw * local_x + sin_yaw * local_z;
+    origin[1] = position[1] + local_y;
+    origin[2] = position[2] - sin_yaw * local_x + cos_yaw * local_z;
+    origin[3] = 1.0f;
+}
+
 static ABI void *submit_anchored_shadows_for_view(void *view) {
     typedef void *(ABI *GetLights)(void *);
     typedef const unsigned char *(ABI *GetView)(void *);
@@ -1258,6 +1293,26 @@ static ABI void *submit_anchored_shadows_for_view(void *view) {
             }
         }
     }
+    static const float white_hue[] = {1.0f, 1.0f, 1.0f};
+    static const float shadow_fade[] = {16.0f, 24.0f};
+    for (unsigned i = 0; i < sizeof(workbench_instances) / sizeof(*workbench_instances); ++i) {
+        float origin[4];
+        workbench_lamp_origin(i, origin);
+        if (light_distance_squared(origin, eye) >= 24.0f * 24.0f) continue;
+        _Alignas(16) unsigned char point[0xa0] = {0};
+        memcpy(point, origin, sizeof(origin));
+        configure_lantern_shadow(point, 0);
+        apply_barrel_source_color(point, white_hue);
+        memcpy(point + 0x5c, shadow_fade, sizeof(shadow_fade));
+        uint32_t before, after;
+        if (trace_fire_shadow_selection) memcpy(&before, lights, sizeof(before));
+        submit(lights, view, point, 0);
+        if (trace_fire_shadow_selection) {
+            memcpy(&after, lights, sizeof(after));
+            fprintf(stderr, "WorkbenchModel index=%u lights=%u->%u origin=%.3f %.3f %.3f\n",
+                    i, before, after, origin[0], origin[1], origin[2]);
+        }
+    }
     return lights;
 }
 
@@ -1271,10 +1326,18 @@ static ABI void submit_workbench_spotlight(void *lights, void *view,
         memcpy(color, spot + 0x10, sizeof(color));
         memcpy(projector, spot + 0x40, sizeof(projector));
         memcpy(&flags, spot + 0x54, sizeof(flags));
-        const int workbench = (flags & UINT32_C(0x00ffffff)) == 1 &&
-            fabsf(color[0] - 7.5f) < 0.001f && fabsf(color[1] - 7.289377f) < 0.001f &&
-            fabsf(color[2] - 4.9725f) < 0.001f && fabsf(projector[0] - 1.5f) < 0.001f &&
-            fabsf(projector[3] - 1.04720f) < 0.001f && fabsf(projector[4] - 0.01745f) < 0.001f;
+        /* Remove the authored lamp projector when its color-independent
+         * location matches the light placed from the workbench model. */
+        if (anchor_views_installed && (flags & UINT32_C(0x00ffffff)) == 1 &&
+            fabsf(projector[0] - 1.5f) < 0.001f) {
+            float position[3];
+            memcpy(position, spot, sizeof(position));
+            for (unsigned i = 0; i < sizeof(workbench_instances) / sizeof(*workbench_instances); ++i) {
+                float origin[4];
+                workbench_lamp_origin(i, origin);
+                if (light_distance_squared(position, origin) < 0.05f * 0.05f) return;
+            }
+        }
         /* The wall animation adds a separate white scene projector
          * while the primary runtime flashlight slot is inactive. */
         const int wall_animation_light = flags == UINT32_C(0x00200001) &&
@@ -1308,22 +1371,7 @@ static ABI void submit_workbench_spotlight(void *lights, void *view,
             submit(lights, view, adjusted, mask);
             return;
         }
-        if (workbench) {
-            _Alignas(16) unsigned char adjusted[0xc0];
-            memcpy(adjusted, spot, sizeof(adjusted));
-            const float range = 2.6f;
-            const float intensity = projector[1] * 2.05f;
-            const float maximum_clip = 0.0f;
-            const float fade[] = {16.0f, 24.0f, 16.0f, 24.0f};
-            flags |= UINT32_C(0x100);
-            memcpy(adjusted + 0x40, &range, sizeof(range));
-            memcpy(adjusted + 0x44, &intensity, sizeof(intensity));
-            memcpy(adjusted + 0x54, &flags, sizeof(flags));
-            memcpy(adjusted + 0x60, &maximum_clip, sizeof(maximum_clip));
-            memcpy(adjusted + 0x6c, fade, sizeof(fade));
-            submit(lights, view, adjusted, mask);
-            return;
-        }
+
     }
     submit(lights, view, spot, mask);
 }

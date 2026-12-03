@@ -9,7 +9,7 @@ Enable the option under **Options → PC Settings → Display → Enable Extra S
 3. At `0xA635E4`, intercept point-light submission and call the original constructor at `0xA638B0`. Enable omni shadow maps with flag `0x200` after classifying an eligible emitter. For persistent Molotov fire, match type 3 in the lower 24 bits, radius greater than 1.5, and the original RGB ratios. Preserve the upper flag byte and the source light's position, color, range and intensity. Matching only the stable flag bits prevents the transient upper byte from switching the shadow on and off.
 4. For burning barrels, identify the authored exterior point light by type, range and warm RGB ratios. Move its origin up by 0.45 units and use the shared lantern profile (RGB 7.50 / 7.2894 / 4.9725, radius 4.5, intensity 0.60). Reduce the matching short-range interior fill to 25%. At `0xA97020`, allow the expanded light bounds to be evaluated even when the original emitter's view mask rejects it. Deduplicate recognized sources by world position and submit nearby ones before the per-view culling bounds are copied at `0xA970C6`. Dynamic discovery applies across chapters and four known barrel positions also have static anchors.
 5. At the same per-view stage, submit the catalogued stationary lantern placements with an upward offset of 0.22 units. This makes their shadows independent of Joel's flashlight. For the kerosene model in Tommy's Dam, identify authored type-1 point lights of radius 2 with RGB near either 1.30 / 0.8717 / 0.40 or 1.00 / 0.758 / 0.50. The second palette was captured in the room with Ellie and Maria and at the pump-room lantern. Promote those native emitters in place with the shared lantern profile and the 16–24 unit shadow fade. Keep static per-view placements for pump-room lantern 5 at XYZ `(-3.89210, 6.31069, -4.48367)` and turbine-hall lantern 8 at `(-74.06360, 4.62890, -27.98560)`. The pump-room lantern 4 now uses its authored emitter.
-6. At `0xA63897`, recognize the original weapon workbench spotlight by its palette, 1.5-unit range and cone angles. Forward the authored light to `0xA63FF0` with spotlight shadow flag `0x100`, range 2.6 and 2.05× intensity. Its direction and cone stay authored. The matcher applies to workbench lamps using that profile throughout the game.
+6. At `0xA63897`, suppress the authored workbench spotlight when it matches a model-derived lamp origin. The per-view hook at `0xA970C6` submits the replacement point light.
 7. In the Vulkan renderer, track indirect draws' reads of argument and count buffers after synchronization. Include indirect command reads in the read mask. Use the resolved texture descriptor after rebind and retain accumulated reader stages on same-layout reads. Leave the volumetric shader logic, constants and cache selection as provided by the port.
 
 ### Snow chapter fire barrels
@@ -47,6 +47,12 @@ Extend the scene spotlight hook at `0xA63897`, before the workbench case. Match 
 With Extra Shadows enabled, copy the scene spotlight descriptor, set the spotlight shadow bit `0x100` at offset `0x54`, and write the 16-to-24-unit shadow fade at offset `0x74`. Forward the copy to `0xA63FF0` with the original view mask. This preserves the source position, direction, cone, color, power and range.
 
 Keep the point-light descriptor copy ahead of every effect-specific edit. Verify the rifle and shotgun flashes, flamethrower, Molotov and fire barrels still illuminate the scene and cast shadows alongside the new spotlights. In Photo Mode, compare the two Extra Shadows settings against a wall or floor, with Joel's flashlight off during the comparison. The combined Windows test was confirmed in game.
+
+### Workbench lamps
+
+Read the 11 named workbench placements from the campaign scene archives. For each placement, rotate the lamp's local offset (1.5906, 1.6041, -0.4975) by the actor yaw and add it to the actor position. Use the same omnidirectional shadow profile as the barrels, with radius 4.5, intensity 0.60, and equal RGB channels normalized to the lantern luminance. Keep the original projector when Extra Shadows is off.
+
+Compare Extra Shadows ON and OFF at an upgrade bench with a prop between the bulb and the table. With ON, check for white illumination and a cast shadow on the work surface. The replacement uses the serialized campaign placements.
 
 ## Build and validate
 
