@@ -1275,6 +1275,39 @@ static ABI void submit_workbench_spotlight(void *lights, void *view,
             fabsf(color[0] - 7.5f) < 0.001f && fabsf(color[1] - 7.289377f) < 0.001f &&
             fabsf(color[2] - 4.9725f) < 0.001f && fabsf(projector[0] - 1.5f) < 0.001f &&
             fabsf(projector[3] - 1.04720f) < 0.001f && fabsf(projector[4] - 0.01745f) < 0.001f;
+        /* The wall animation adds a separate white scene projector
+         * while the primary runtime flashlight slot is inactive. */
+        const int wall_animation_light = flags == UINT32_C(0x00200001) &&
+            color[0] == 1.0f && color[1] == 1.0f && color[2] == 1.0f &&
+            projector[0] == 20.0f && projector[1] == 3.0f;
+        /* Bill and Tess use separate palette and power values for the
+         * shorter illumination pass of their paired spotlights. */
+        const int bill_profile =
+            color[0] == 25.5f && color[1] == 25.0f && color[2] == 20.0f &&
+            projector[1] == 0.25f;
+        const int tess_profile =
+            color[0] == 50.0f && color[1] == 50.0f && color[2] == 50.0f &&
+            projector[1] == 1.0f;
+        const int ellie_or_henry_profile =
+            (flags & ~UINT32_C(0x40000000)) == UINT32_C(0x00200001) &&
+            color[0] == 25.5f && color[1] == 25.0f && color[2] == 20.0f &&
+            projector[1] == 1.0f;
+        const int companion_flashlight_fill =
+            (flags == UINT32_C(0x00200001) && (bill_profile || tess_profile)) ||
+            ellie_or_henry_profile;
+        const int enemy_flashlight_fill = flags == UINT32_C(0x00200001) &&
+            color[0] == 50.0f && color[1] == 50.0f && color[2] == 45.0f &&
+            projector[1] == 1.0f;
+        if (wall_animation_light || companion_flashlight_fill || enemy_flashlight_fill) {
+            _Alignas(16) unsigned char adjusted[0xc0];
+            static const float shadow_fade[] = {16.0f, 24.0f};
+            memcpy(adjusted, spot, sizeof(adjusted));
+            flags |= UINT32_C(0x100);
+            memcpy(adjusted + 0x54, &flags, sizeof(flags));
+            memcpy(adjusted + 0x74, shadow_fade, sizeof(shadow_fade));
+            submit(lights, view, adjusted, mask);
+            return;
+        }
         if (workbench) {
             _Alignas(16) unsigned char adjusted[0xc0];
             memcpy(adjusted, spot, sizeof(adjusted));

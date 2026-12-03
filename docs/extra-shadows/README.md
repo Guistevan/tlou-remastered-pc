@@ -32,6 +32,22 @@ Apply the shared lantern shadow profile to the copied descriptor, preserving the
 
 With CUSA00552 01.11, compare Extra Shadows ON and OFF in Photo Mode at all three flares. With ON, look for red light and projected shadows on nearby surfaces. All three were confirmed in the Windows test.
 
+### Wall animation and character flashlights
+
+Extend the scene spotlight hook at `0xA63897`, before the workbench case. Match the unshadowed projectors using the captured flags, RGB and power. The animation projector also requires its original 20-unit range.
+
+| Projector | Flags | RGB | Power |
+| --- | --- | --- | --- |
+| Wall takedown animation | `0x00200001` | 1 / 1 / 1 | 3 |
+| Bill's flashlight | `0x00200001` | 25.5 / 25 / 20 | 0.25 |
+| Tess's flashlight | `0x00200001` | 50 / 50 / 50 | 1 |
+| Henry and Ellie flashlights | `0x40200001` or `0x00200001` | 25.5 / 25 / 20 | 1 |
+| Enemy handheld and weapon-mounted flashlights | `0x00200001` | 50 / 50 / 45 | 1 |
+
+With Extra Shadows enabled, copy the scene spotlight descriptor, set the spotlight shadow bit `0x100` at offset `0x54`, and write the 16-to-24-unit shadow fade at offset `0x74`. Forward the copy to `0xA63FF0` with the original view mask. This preserves the source position, direction, cone, color, power and range.
+
+Keep the point-light descriptor copy ahead of every effect-specific edit. Verify the rifle and shotgun flashes, flamethrower, Molotov and fire barrels still illuminate the scene and cast shadows alongside the new spotlights. In Photo Mode, compare the two Extra Shadows settings against a wall or floor, with Joel's flashlight off during the comparison. The combined Windows test was confirmed in game.
+
 ## Build and validate
 
 Integrate the source changes into the full port checkout and configure the Windows CMake/Ninja toolchain with the port dependencies. Run `ninja -C gow3_pc/out/gpu gow3-probe` from the root when that directory is your configured build. Use the result with a CUSA00552 01.11 installation and retain the installed volumetric shader cache.
